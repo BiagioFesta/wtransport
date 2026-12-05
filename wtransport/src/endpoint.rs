@@ -587,6 +587,11 @@ impl IntoFuture for IncomingSession {
 /// [`Future`] for an in-progress incoming connection attempt.
 ///
 /// Created by awaiting an [`IncomingSession`]
+///
+/// Once the client's `ClientHello` has been processed, the server sends its HTTP/3 SETTINGS
+/// without waiting for the handshake to complete (0.5-RTT data), so that the client can send
+/// its session request one round trip sooner. Nothing is read from the client before the
+/// handshake completes.
 pub struct IncomingSessionFuture(Pin<Box<DynFutureIncomingSession>>);
 
 impl IncomingSessionFuture {
@@ -610,21 +615,49 @@ impl IncomingSessionFuture {
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
-        Self(Box::pin(async move {
-            let quic_connection = quic_connecting.await?;
-            Self::accept(quic_connection).await
-        }))
+        Self(Box::pin(Self::accept_connecting(quic_connecting)))
     }
 
     fn new(quic_incoming: quinn::Incoming) -> Self {
         Self(Box::pin(async move {
-            let quic_connection = quic_incoming.await?;
-            Self::accept(quic_connection).await
+            Self::accept_connecting(quic_incoming.accept()?).await
         }))
     }
 
-    async fn accept(quic_connection: quinn::Connection) -> Result<SessionRequest, ConnectionError> {
-        let driver = Driver::init(quic_connection.clone());
+    /// Starts the HTTP/3 driver as soon as the client's whole `ClientHello` has been processed,
+    /// so that the server's SETTINGS leave with its first flight (0.5-RTT).
+    ///
+    /// A client must not send its extended CONNECT before it has the server's SETTINGS, so a
+    /// driver started only once the handshake completes costs every session one round trip.
+    ///
+    /// quinn takes the client's transport parameters, and so its stream limits, in the step in
+    /// which rustls writes the `ServerHello` and picks the ALPN. But it signals the handshake
+    /// data as soon as rustls knows the SNI, and a `ClientHello` that draws a
+    /// `HelloRetryRequest` and carries SNI makes it signal one round trip before that step. Such
+    /// a connection keeps the driver started after the handshake.
+    async fn accept_connecting(
+        mut quic_connecting: quinn::Connecting,
+    ) -> Result<SessionRequest, ConnectionError> {
+        if protocol_negotiated(quic_connecting.handshake_data().await?) {
+            match quic_connecting.into_0rtt() {
+                Ok((quic_connection, handshake)) => {
+                    return Self::accept(quic_connection, Some(handshake)).await;
+                }
+                Err(connecting) => quic_connecting = connecting,
+            }
+        }
+
+        Self::accept(quic_connecting.await?, None).await
+    }
+
+    async fn accept(
+        quic_connection: quinn::Connection,
+        handshake: Option<quinn::ZeroRttAccepted>,
+    ) -> Result<SessionRequest, ConnectionError> {
+        let driver = match handshake {
+            Some(handshake) => Driver::init_0rtt(quic_connection.clone(), handshake),
+            None => Driver::init(quic_connection.clone()),
+        };
 
         let _settings = driver.accept_settings().await.map_err(|driver_error| {
             ConnectionError::with_driver_error(driver_error, &quic_connection)
@@ -638,6 +671,14 @@ impl IncomingSessionFuture {
 
         Ok(SessionRequest::new(quic_connection, driver, stream_session))
     }
+}
+
+/// Whether rustls has picked the application protocol, which it does as it writes the
+/// `ServerHello`: quinn applies the peer's transport parameters in that same step.
+fn protocol_negotiated(handshake_data: Box<dyn std::any::Any>) -> bool {
+    handshake_data
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .is_ok_and(|handshake_data| handshake_data.protocol.is_some())
 }
 
 impl Future for IncomingSessionFuture {
@@ -805,11 +846,18 @@ impl SessionRequest {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::config::DnsLookupFuture;
     use crate::tls::client::build_default_tls_config;
+    use crate::tls::client::ServerHashVerification;
     use crate::tls::Identity;
+    use crate::tls::Sha256Digest;
     use rustls::pki_types::CertificateDer;
     use rustls::RootCertStore;
+    use std::net::IpAddr;
+    use std::net::Ipv4Addr;
     use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn client_can_read_connect_response_headers() {
@@ -901,5 +949,314 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// Where the test endpoints bind. On macOS a dual-stack socket on `[::]:0` and an IPv4
+    /// socket on `127.0.0.1:0` can get the same port, and the proxy's datagrams then reach the
+    /// IPv4 socket only.
+    const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    /// How long the proxy holds each datagram, each way: far longer than a busy machine takes
+    /// for one step, so that no datagram is counted in the wrong round trip.
+    const DELAY: Duration = Duration::from_millis(100);
+
+    #[derive(Default)]
+    struct Rounds {
+        to_server: u32,
+        to_client: u32,
+        first_flight: usize,
+    }
+
+    /// A UDP proxy on loopback between one client and a server, which numbers the round trips
+    /// by the order of the datagrams alone: a client datagram belongs to the round trip after
+    /// the last one whose server datagrams reached the client, and a server datagram to the
+    /// last round trip whose client datagrams reached the server. So the count does not depend
+    /// on how long the machine takes for each step.
+    struct RoundTripProxy {
+        address: SocketAddr,
+        rounds: Arc<std::sync::Mutex<Rounds>>,
+    }
+
+    impl RoundTripProxy {
+        /// `hold` holds the client datagram of that index that much longer; the datagrams
+        /// after it wait behind it.
+        async fn start(server: SocketAddr, hold: Option<(usize, Duration)>) -> Self {
+            let outside = Arc::new(UdpSocket::bind(LOOPBACK).await.unwrap());
+            let inside = Arc::new(UdpSocket::bind(LOOPBACK).await.unwrap());
+            inside.connect(server).await.unwrap();
+            let address = outside.local_addr().unwrap();
+            let rounds = Arc::new(std::sync::Mutex::new(Rounds::default()));
+            let client = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+
+            let (up, mut up_queue) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn({
+                let (outside, rounds, client) = (outside.clone(), rounds.clone(), client.clone());
+                async move {
+                    let mut buffer = vec![0; 65_536];
+                    for index in 0.. {
+                        let Ok((len, from)) = outside.recv_from(&mut buffer).await else {
+                            break;
+                        };
+                        *client.lock().unwrap() = Some(from);
+                        let mut rounds = rounds.lock().unwrap();
+                        let round = rounds.to_client + 1;
+                        rounds.first_flight += usize::from(round == 1);
+                        let held = match hold {
+                            Some((at, more)) if at == index => more,
+                            _ => Duration::ZERO,
+                        };
+                        let _ =
+                            up.send((Instant::now() + DELAY + held, round, buffer[..len].to_vec()));
+                    }
+                }
+            });
+            tokio::spawn({
+                let (inside, rounds) = (inside.clone(), rounds.clone());
+                async move {
+                    while let Some((at, round, datagram)) = up_queue.recv().await {
+                        tokio::time::sleep_until(at).await;
+                        let _ = inside.send(&datagram).await;
+                        let mut rounds = rounds.lock().unwrap();
+                        rounds.to_server = rounds.to_server.max(round);
+                    }
+                }
+            });
+
+            let (down, mut down_queue) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn({
+                let rounds = rounds.clone();
+                async move {
+                    let mut buffer = vec![0; 65_536];
+                    while let Ok(len) = inside.recv(&mut buffer).await {
+                        let round = rounds.lock().unwrap().to_server;
+                        let _ = down.send((Instant::now() + DELAY, round, buffer[..len].to_vec()));
+                    }
+                }
+            });
+            tokio::spawn({
+                let rounds = rounds.clone();
+                async move {
+                    while let Some((at, round, datagram)) = down_queue.recv().await {
+                        tokio::time::sleep_until(at).await;
+                        let Some(client) = *client.lock().unwrap() else {
+                            continue;
+                        };
+                        let _ = outside.send_to(&datagram, client).await;
+                        let mut rounds = rounds.lock().unwrap();
+                        rounds.to_client = rounds.to_client.max(round);
+                    }
+                }
+            });
+
+            Self { address, rounds }
+        }
+
+        /// The last round trip whose server datagrams reached the client.
+        fn round(&self) -> u32 {
+            self.rounds.lock().unwrap().to_client
+        }
+
+        /// How many datagrams the client sent in its first round trip.
+        fn first_flight(&self) -> usize {
+            self.rounds.lock().unwrap().first_flight
+        }
+    }
+
+    #[derive(Debug)]
+    struct Resolve(SocketAddr);
+
+    impl DnsResolver for Resolve {
+        fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+            let address = self.0;
+            Box::pin(async move { Ok(Some(address)) })
+        }
+    }
+
+    fn test_server() -> (Endpoint<endpoint_side::Server>, Sha256Digest) {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address(LOOPBACK)
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        (server, hash)
+    }
+
+    fn client_tls(hash: Sha256Digest) -> rustls::ClientConfig {
+        build_default_tls_config(
+            Arc::new(RootCertStore::empty()),
+            Some(Arc::new(ServerHashVerification::new([hash]))),
+        )
+    }
+
+    /// A key exchange group the server's crypto provider does not support (secp521r1).
+    #[derive(Debug)]
+    struct UnsupportedGroup;
+
+    static UNSUPPORTED_GROUP: UnsupportedGroup = UnsupportedGroup;
+
+    impl rustls::crypto::SupportedKxGroup for UnsupportedGroup {
+        fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+            Ok(Box::new(UnsupportedShare))
+        }
+
+        fn name(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::secp521r1
+        }
+    }
+
+    struct UnsupportedShare;
+
+    impl rustls::crypto::ActiveKeyExchange for UnsupportedShare {
+        fn complete(
+            self: Box<Self>,
+            _peer_public_key: &[u8],
+        ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+            Err(rustls::Error::General("never selected".into()))
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            &[4; 133]
+        }
+
+        fn group(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::secp521r1
+        }
+    }
+
+    /// A client whose first `ClientHello` draws a `HelloRetryRequest`: it lists first a group
+    /// the server does not support and sends its only key share for it.
+    fn retry_tls(hash: Sha256Digest) -> rustls::ClientConfig {
+        let mut provider =
+            rustls::crypto::CryptoProvider::clone(client_tls(hash.clone()).crypto_provider());
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        provider.kx_groups.insert(0, &UNSUPPORTED_GROUP);
+
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ServerHashVerification::new([hash])))
+            .with_no_client_auth();
+        tls.alpn_protocols = [crate::tls::WEBTRANSPORT_ALPN.to_vec()].to_vec();
+        tls
+    }
+
+    async fn accept_session(server: &Endpoint<endpoint_side::Server>) -> Connection {
+        server.accept().await.await.unwrap().accept().await.unwrap()
+    }
+
+    /// Opens a session through `proxy` to `localhost`, so that the `ClientHello` carries SNI,
+    /// while `accept` accepts it on the server; returns the round trip in which the client
+    /// got the server's response.
+    async fn open_session<F>(tls: rustls::ClientConfig, proxy: &RoundTripProxy, accept: F) -> u32
+    where
+        F: Future<Output = Connection>,
+    {
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(LOOPBACK)
+                .with_custom_tls(tls)
+                .dns_resolver(Resolve(proxy.address))
+                .build(),
+        )
+        .unwrap();
+        let url = format!("https://localhost:{}", proxy.address.port());
+
+        let connect = async {
+            let connection = client.connect(url).await.unwrap();
+            (connection, proxy.round())
+        };
+        let (_server_connection, (_client_connection, round)) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(accept, connect)
+            })
+            .await
+            .expect("no session opened in 5 s");
+
+        round
+    }
+
+    #[tokio::test]
+    async fn session_opens_in_two_round_trips() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(server.local_addr().unwrap(), None).await;
+
+        let round = open_session(client_tls(hash), &proxy, accept_session(&server)).await;
+
+        assert_eq!(round, 2);
+    }
+
+    // quinn takes the client's stream limits from its transport parameters only once the whole
+    // ClientHello is in: a driver started on the first of two datagrams would find no limit.
+    #[tokio::test]
+    async fn client_hello_in_two_datagrams_held_apart_opens_in_two_round_trips() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(
+            server.local_addr().unwrap(),
+            Some((1, Duration::from_millis(200))),
+        )
+        .await;
+        let mut tls = client_tls(hash);
+        tls.alpn_protocols
+            .extend((0..6).map(|index| vec![b'a' + index; 200]));
+
+        let round = open_session(tls, &proxy, accept_session(&server)).await;
+
+        assert_eq!(proxy.first_flight(), 2);
+        assert_eq!(round, 2);
+    }
+
+    // The retry costs one round trip, and the driver starts once the handshake completes, as
+    // it did before 0.5-RTT.
+    #[tokio::test]
+    async fn client_hello_drawing_a_retry_with_sni_opens_in_four_round_trips() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(server.local_addr().unwrap(), None).await;
+
+        let round = open_session(retry_tls(hash), &proxy, accept_session(&server)).await;
+
+        assert_eq!(round, 4);
+    }
+
+    // A connection turned to 0.5-RTT on the first ClientHello of a client that draws a retry
+    // and sends SNI has no stream limit yet, and the second ClientHello raises the limits
+    // without waking the driver's opener: the control stream must still open once the
+    // handshake completes.
+    #[tokio::test]
+    async fn control_stream_opens_after_a_missed_stream_limit_wake_up() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(server.local_addr().unwrap(), None).await;
+
+        let accept = async {
+            let mut quic_connecting = server.accept().await.0.accept().unwrap();
+            let handshake_data = quic_connecting
+                .handshake_data()
+                .await
+                .unwrap()
+                .downcast::<quinn::crypto::rustls::HandshakeData>()
+                .unwrap();
+            assert_eq!(handshake_data.server_name.as_deref(), Some("localhost"));
+            assert_eq!(handshake_data.protocol, None);
+
+            let Ok((quic_connection, handshake)) = quic_connecting.into_0rtt() else {
+                panic!("a server connection is always converted into 0.5-RTT");
+            };
+            IncomingSessionFuture::accept(quic_connection, Some(handshake))
+                .await
+                .unwrap()
+                .accept()
+                .await
+                .unwrap()
+        };
+
+        let round = open_session(retry_tls(hash), &proxy, accept).await;
+
+        assert_eq!(round, 4);
     }
 }
