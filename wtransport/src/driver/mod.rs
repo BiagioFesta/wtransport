@@ -47,6 +47,23 @@ pub struct Driver {
 
 impl Driver {
     pub fn init(quic_connection: quinn::Connection) -> Self {
+        Self::start(quic_connection, None)
+    }
+
+    /// Starts the driver on a server connection still in its handshake (0.5-RTT).
+    ///
+    /// `handshake` is the future returned by [`quinn::Connecting::into_0rtt`].
+    pub fn init_0rtt(
+        quic_connection: quinn::Connection,
+        handshake: quinn::ZeroRttAccepted,
+    ) -> Self {
+        Self::start(quic_connection, Some(handshake))
+    }
+
+    fn start(
+        quic_connection: quinn::Connection,
+        handshake: Option<quinn::ZeroRttAccepted>,
+    ) -> Self {
         let ready_settings = mpsc::channel(1);
         let ready_sessions = bichannel(1);
         let ready_uni_wt_streams = mpsc::channel(4);
@@ -64,7 +81,7 @@ impl Driver {
                 ready_datagrams.0,
                 driver_result.0,
             )
-            .run()
+            .run(handshake)
             .instrument(debug_span!("Driver", quic_id = quic_connection.stable_id())),
         );
 
@@ -241,6 +258,7 @@ mod worker {
     use crate::driver::streams::qpack::RemoteQPackEncStream;
     use crate::driver::streams::settings::LocalSettingsStream;
     use crate::driver::streams::settings::RemoteSettingsStream;
+    use crate::driver::streams::unilocal::StreamUniLocalQuic;
     use crate::driver::streams::uniremote::StreamUniRemoteH3;
     use crate::driver::streams::ProtoReadError;
     use crate::driver::streams::ProtoWriteError;
@@ -294,11 +312,11 @@ mod worker {
             }
         }
 
-        pub async fn run(mut self) {
+        pub async fn run(mut self, handshake: Option<quinn::ZeroRttAccepted>) {
             debug!("Started");
 
             let error = self
-                .run_impl()
+                .run_impl(handshake)
                 .await
                 .expect_err("Worker must return an error");
 
@@ -321,7 +339,10 @@ mod worker {
             self.driver_result.set(error);
         }
 
-        async fn run_impl(&mut self) -> Result<(), DriverError> {
+        async fn run_impl(
+            &mut self,
+            mut handshake: Option<quinn::ZeroRttAccepted>,
+        ) -> Result<(), DriverError> {
             let mut remote_settings_watcher = self.remote_settings_stream.subscribe();
             let mut ready_uni_h3_streams = mpsc::channel(4);
             let mut ready_bi_h3_streams = mpsc::channel(1);
@@ -329,8 +350,17 @@ mod worker {
             let driver_result = self.driver_result.clone();
 
             tokio::select! {
-                result = self.open_and_send_settings() => result?,
+                result = self.open_and_send_settings(&mut handshake) => result?,
                 () = driver_result.closed() => return Err(DriverError::NotConnected),
+            }
+
+            // In 0.5-RTT only the SETTINGS go out early: nothing is read from the peer before the
+            // handshake completes.
+            if let Some(handshake) = handshake {
+                tokio::select! {
+                    _ = handshake => {}
+                    () = driver_result.closed() => return Err(DriverError::NotConnected),
+                }
             }
 
             loop {
@@ -394,10 +424,13 @@ mod worker {
             }
         }
 
-        async fn open_and_send_settings(&mut self) -> Result<(), DriverError> {
+        async fn open_and_send_settings(
+            &mut self,
+            handshake: &mut Option<quinn::ZeroRttAccepted>,
+        ) -> Result<(), DriverError> {
             assert!(self.local_settings_stream.is_empty());
 
-            let stream = match Stream::open_uni(&self.quic_connection)
+            let stream = match Self::open_control_stream(&self.quic_connection, handshake)
                 .await
                 .ok_or(DriverError::NotConnected)?
                 .upgrade(StreamHeader::new_control())
@@ -412,6 +445,29 @@ mod worker {
 
             self.local_settings_stream.set_stream(stream);
             self.local_settings_stream.send_settings().await
+        }
+
+        /// Opens the local control stream.
+        ///
+        /// In 0.5-RTT the peer's stream limits may not be known yet when the opener first runs,
+        /// and quinn raises them from the peer's transport parameters without waking an opener
+        /// that found none. So when the handshake completes first, a fresh opener is polled: a
+        /// missed wake-up then costs the timing of a driver started after the handshake, never
+        /// the control stream. `handshake` is left `None` once it has resolved.
+        async fn open_control_stream(
+            quic_connection: &quinn::Connection,
+            handshake: &mut Option<quinn::ZeroRttAccepted>,
+        ) -> Option<StreamUniLocalQuic> {
+            if let Some(pending) = handshake {
+                tokio::select! {
+                    biased;
+                    stream = Stream::open_uni(quic_connection) => return stream,
+                    _ = pending => {}
+                }
+                *handshake = None;
+            }
+
+            Stream::open_uni(quic_connection).await
         }
 
         async fn accept_uni(
