@@ -175,14 +175,17 @@ impl<'a> Frame<'a> {
 
     /// Reads a [`Frame`] from a [`BytesReader`].
     ///
-    /// It returns [`None`] if the `bytes_reader` does not contain enough bytes
-    /// to parse an entire frame.
+    /// Returns `Ok(None)` if the frame is incomplete. If a known frame's declared
+    /// payload length exceeds the size limit, this method returns
+    /// [`ParseError::PayloadTooBig`] without waiting for the payload.
     ///
     /// For unknown frames, this method returns `Ok(None)` until the entire frame
     /// is available, regardless of the declared payload length. It then consumes
     /// the frame and returns [`ParseError::UnknownFrame`].
+    /// The next read starts at the following frame.
     ///
-    /// In case [`None`] or [`Err`], `bytes_reader` might be partially read.
+    /// On `Ok(None)` or other errors, the reader may have advanced. Use
+    /// [`Self::read_from_buffer`] to preserve the offset in these cases.
     pub fn read<R>(bytes_reader: &mut R) -> Result<Option<Self>, ParseError>
     where
         R: BytesReader<'a>,
@@ -237,8 +240,8 @@ impl<'a> Frame<'a> {
     /// Reads a [`Frame`] from a `reader`.
     ///
     /// An unknown frame is consumed whole before [`ParseError::UnknownFrame`] is returned,
-    /// so the next read starts at the following frame. Only known payloads are subject
-    /// to the 4096-byte limit.
+    /// so the next read starts at the following frame. The payload size limit
+    /// applies only to known frames.
     ///
     /// Dropping this future mid-frame loses the bytes already read.
     #[cfg(feature = "async")]
@@ -307,10 +310,11 @@ impl<'a> Frame<'a> {
 
     /// Reads a [`Frame`] from a [`BufferReader`].
     ///
-    /// It returns [`None`] if the `buffer_reader` does not contain enough bytes
-    /// to parse an entire frame.
+    /// Returns the same result as [`Self::read`] and advances the offset only
+    /// on `Ok(Some(frame))`.
     ///
-    /// The offset advances only when a frame is returned.
+    /// For unknown frames, this method returns `Ok(None)` until the entire frame
+    /// is available, then returns [`ParseError::UnknownFrame`] without consuming it.
     pub fn read_from_buffer(
         buffer_reader: &mut BufferReader<'a>,
     ) -> Result<Option<Self>, ParseError> {
