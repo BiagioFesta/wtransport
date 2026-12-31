@@ -16,7 +16,7 @@ impl CloseWebTransportSession {
     /// # Panics
     ///
     /// Panics if `capsule` is not
-    /// [`CloseWebTransportSession`](CapsuleKind::CloseWebtransportsession) type.
+    /// [`CloseWebTransportSession`](CapsuleKind::CloseWebTransportSession) type.
     pub fn with_capsule(capsule: &Capsule) -> Result<Self, ErrorCode> {
         const MAX_REASON_LEN: usize = 1024;
 

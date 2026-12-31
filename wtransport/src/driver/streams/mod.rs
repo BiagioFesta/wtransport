@@ -1,6 +1,7 @@
 use crate::driver::utils::streamid_q2w;
 use crate::driver::utils::varint_q2w;
 use crate::driver::utils::varint_w2q;
+use crate::driver::DriverError;
 use crate::error::ClosedStream;
 use crate::error::StreamReadError;
 use crate::error::StreamReadExactError;
@@ -8,6 +9,8 @@ use crate::error::StreamWriteError;
 use crate::SessionId;
 use crate::StreamId;
 use crate::VarInt;
+use std::future::pending;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::ready;
 use std::task::Context;
@@ -22,6 +25,31 @@ use wtransport_proto::stream_header::StreamKind;
 
 pub type ProtoReadError = wtransport_proto::stream::IoReadError;
 pub type ProtoWriteError = wtransport_proto::stream::IoWriteError;
+
+// The driver recreates run_control_streams on every select! iteration. Keep the
+// future that owns the stream and any partially read frame alive between polls.
+#[derive(Default)]
+struct ControlStreamFuture(Option<Pin<Box<dyn Future<Output = DriverError> + Send>>>);
+
+impl ControlStreamFuture {
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn set<F>(&mut self, future: F)
+    where
+        F: Future<Output = DriverError> + Send + 'static,
+    {
+        self.0 = Some(Box::pin(future));
+    }
+
+    async fn run(&mut self) -> DriverError {
+        match self.0.as_mut() {
+            Some(future) => future.await,
+            None => pending().await,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct AlreadyStop;

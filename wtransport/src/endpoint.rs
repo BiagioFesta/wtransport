@@ -805,11 +805,16 @@ impl SessionRequest {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::driver::streams::connect::ConnectStream;
+    use crate::driver::streams::settings::RemoteSettingsStream;
+    use crate::driver::streams::Stream;
+    use crate::driver::DriverError;
     use crate::tls::client::build_default_tls_config;
     use crate::tls::Identity;
     use rustls::pki_types::CertificateDer;
     use rustls::RootCertStore;
     use std::time::Duration;
+    use wtransport_proto::settings::SettingId;
 
     #[tokio::test]
     async fn client_can_read_connect_response_headers() {
@@ -909,6 +914,77 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), client_connection.closed())
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_resumes_close_capsule_after_cancelled_read() {
+        let (server, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        // DATA carrying CLOSE_WEBTRANSPORT_SESSION with code 42 and reason "ok".
+        let frame = [0x00, 9, 0x68, 0x43, 6, 0, 0, 0, 42, b'o', b'k'];
+        for split in 1..frame.len() {
+            let (mut send, _recv) = client.open_bi().await.unwrap();
+            send.write_all(&frame[..split]).await.unwrap();
+
+            let stream = Stream::accept_bi(&server).await.unwrap().upgrade();
+            let request = SessionRequestProto::new("https://localhost/").unwrap();
+            let mut connect = ConnectStream::empty();
+            connect.set_stream(stream.into_session(request));
+
+            // Poll the available prefix once, then drop the pending run future.
+            tokio::select! {
+                biased;
+                error = connect.run() => panic!("unexpected close at byte {split}: {error:?}"),
+                () = std::future::ready(()) => {}
+            }
+
+            send.write_all(&frame[split..]).await.unwrap();
+            send.finish().unwrap();
+
+            let DriverError::ApplicationClosed(close) = connect.run().await else {
+                panic!("expected application close at split {split}");
+            };
+            assert_eq!(close.code(), VarInt::from_u32(42));
+            assert_eq!(close.reason(), b"ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn control_resumes_settings_after_cancelled_read() {
+        let (server, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        // Control stream and SETTINGS header. The payload alone looks like empty HEADERS.
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(&[0x00, 0x04, 0x02]).await.unwrap();
+
+        let stream = Stream::accept_uni(&server)
+            .await
+            .unwrap()
+            .upgrade()
+            .await
+            .unwrap();
+        let mut control = RemoteSettingsStream::empty();
+        let mut watcher = control.subscribe();
+        control.set_stream(stream);
+
+        tokio::select! {
+            biased;
+            error = control.run() => panic!("unexpected close before payload: {error:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        send.write_all(&[0x01, 0x00]).await.unwrap();
+
+        let settings = tokio::select! {
+            error = control.run() => panic!("unexpected close: {error:?}"),
+            settings = watcher.accept_settings() => settings.unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing SETTINGS"),
+        };
+
+        assert_eq!(
+            settings.get(SettingId::QPackMaxTableCapacity),
+            Some(VarInt::from_u32(0))
         );
     }
 }
