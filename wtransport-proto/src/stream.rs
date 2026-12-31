@@ -1293,6 +1293,7 @@ mod tests {
         assert_eq!(frame.payload(), b"grease");
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn uni_remote_skips_unknown_frame_async() {
         let buffer = control_stream_with_unknown_frame();

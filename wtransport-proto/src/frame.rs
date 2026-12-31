@@ -508,6 +508,7 @@ mod tests {
         Settings::with_frame(&frame).unwrap();
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn settings_async() {
         let settings = Settings::builder()
@@ -538,6 +539,7 @@ mod tests {
         Headers::with_frame(&frame).unwrap();
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn headers_async() {
         let headers = Headers::from_iter([("key1", "value1")]);
@@ -566,6 +568,7 @@ mod tests {
         assert!(matches!(frame.kind(), FrameKind::WebTransport));
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn webtransport_async() {
         let session_id = SessionId::try_from_varint(VarInt::from_u32(0)).unwrap();
@@ -590,6 +593,7 @@ mod tests {
             .is_none());
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn read_eof_async() {
         let buffer = Frame::serialize_any(FrameKind::Data.id(), b"This is a test payload");
@@ -610,6 +614,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn read_eof_webtransport_async() {
         let session_id = SessionId::try_from_varint(VarInt::from_u32(0)).unwrap();
@@ -649,6 +654,7 @@ mod tests {
         assert!(reader.is_empty());
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn unknown_frame_async() {
         let mut buffer =
@@ -698,6 +704,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn invalid_session_id_async() {
         let invalid_session_id = SessionId::maybe_invalid(VarInt::from_u32(1));
@@ -725,6 +732,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn payload_too_big_async() {
         let mut buffer = Vec::new();
@@ -757,6 +765,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn unknown_frame_payload_too_big_async() {
         let mut buffer = Vec::new();
