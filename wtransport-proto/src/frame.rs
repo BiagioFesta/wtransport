@@ -178,8 +178,9 @@ impl<'a> Frame<'a> {
     /// It returns [`None`] if the `bytes_reader` does not contain enough bytes
     /// to parse an entire frame.
     ///
-    /// Unknown frames must fit in the input buffer. They are consumed whole before
-    /// [`ParseError::UnknownFrame`] is returned. The 4096-byte limit applies to known payloads.
+    /// For unknown frames, this method returns `Ok(None)` until the entire frame
+    /// is available, regardless of the declared payload length. It then consumes
+    /// the frame and returns [`ParseError::UnknownFrame`].
     ///
     /// In case [`None`] or [`Err`], `bytes_reader` might be partially read.
     pub fn read<R>(bytes_reader: &mut R) -> Result<Option<Self>, ParseError>
@@ -210,14 +211,17 @@ impl<'a> Frame<'a> {
             Ok(Some(Self::new_webtransport(session_id)))
         } else {
             let payload_len = match bytes_reader.get_varint() {
-                Some(payload_len) => usize::try_from(payload_len.into_inner())
-                    .map_err(|_| ParseError::PayloadTooBig)?,
+                Some(payload_len) => payload_len.into_inner(),
                 None => return Ok(None),
             };
 
-            if kind.is_some() && payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED {
+            if kind.is_some() && payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED as u64 {
                 return Err(ParseError::PayloadTooBig);
             }
+
+            let Ok(payload_len) = usize::try_from(payload_len) else {
+                return Ok(None);
+            };
 
             let Some(payload) = bytes_reader.get_bytes(payload_len) else {
                 return Ok(None);
@@ -778,6 +782,25 @@ mod tests {
             Err(ParseError::UnknownFrame)
         ));
         assert_eq!(reader.offset(), buffer.len());
+    }
+
+    #[test]
+    fn unknown_frame_length_exceeds_u32() {
+        let mut buffer = Vec::new();
+        buffer.put_varint(VarInt::from_u32(0x22)).unwrap();
+        buffer
+            .put_varint(VarInt::try_from_u64(u64::from(u32::MAX) + 1).unwrap())
+            .unwrap();
+
+        let mut reader = buffer.as_slice();
+        assert!(Frame::read(&mut reader).unwrap().is_none());
+        assert!(reader.is_empty());
+
+        let mut buffer_reader = BufferReader::new(&buffer);
+        assert!(Frame::read_from_buffer(&mut buffer_reader)
+            .unwrap()
+            .is_none());
+        assert_eq!(buffer_reader.offset(), 0);
     }
 
     #[cfg(feature = "async")]
