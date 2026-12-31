@@ -21,8 +21,6 @@ use crate::bytes;
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     /// Error for unknown frame ID.
-    ///
-    /// The whole frame has been consumed, so the next frame can be read right after it.
     #[error("cannot parse HTTP3 frame as ID is unknown")]
     UnknownFrame,
 
@@ -90,7 +88,7 @@ impl FrameKind {
         id.into_inner() >= 0x21 && (id.into_inner() - 0x21).is_multiple_of(0x1f)
     }
 
-    const fn parse(id: VarInt) -> Option<Self> {
+    pub(crate) const fn parse(id: VarInt) -> Option<Self> {
         match id {
             frame_kind_ids::DATA => Some(FrameKind::Data),
             frame_kind_ids::HEADERS => Some(FrameKind::Headers),
@@ -180,20 +178,28 @@ impl<'a> Frame<'a> {
     /// It returns [`None`] if the `bytes_reader` does not contain enough bytes
     /// to parse an entire frame.
     ///
-    /// An unknown frame is consumed whole before [`ParseError::UnknownFrame`] is returned,
-    /// so the next read starts at the following frame. Only known payloads are subject
-    /// to the 4096-byte limit.
+    /// Unknown frames must fit in the input buffer. They are consumed whole before
+    /// [`ParseError::UnknownFrame`] is returned. The 4096-byte limit applies to known payloads.
     ///
     /// In case [`None`] or [`Err`], `bytes_reader` might be partially read.
     pub fn read<R>(bytes_reader: &mut R) -> Result<Option<Self>, ParseError>
     where
         R: BytesReader<'a>,
     {
-        let kind = match bytes_reader.get_varint() {
-            Some(kind_id) => FrameKind::parse(kind_id),
-            None => return Ok(None),
+        let Some(id) = bytes_reader.get_varint() else {
+            return Ok(None);
         };
 
+        Self::read_payload(FrameKind::parse(id), bytes_reader)
+    }
+
+    pub(crate) fn read_payload<R>(
+        kind: Option<FrameKind>,
+        bytes_reader: &mut R,
+    ) -> Result<Option<Self>, ParseError>
+    where
+        R: BytesReader<'a>,
+    {
         if matches!(kind, Some(FrameKind::WebTransport)) {
             let session_id = match bytes_reader.get_varint() {
                 Some(session_id) => SessionId::try_from_varint(session_id)
@@ -239,12 +245,25 @@ impl<'a> Frame<'a> {
     {
         use crate::bytes::BytesReaderAsync;
 
+        let id = reader.get_varint().await?;
+        Self::read_payload_async(FrameKind::parse(id), reader).await
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) async fn read_payload_async<R>(
+        kind: Option<FrameKind>,
+        reader: &mut R,
+    ) -> Result<Frame<'a>, IoReadError>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        use crate::bytes::BytesReaderAsync;
+
         let mid_frame = |error: bytes::IoReadError| match error {
             bytes::IoReadError::ImmediateFin => bytes::IoReadError::UnexpectedFin,
             error => error,
         };
 
-        let kind = FrameKind::parse(reader.get_varint().await?);
         let value = reader.get_varint().await.map_err(mid_frame)?;
 
         if matches!(kind, Some(FrameKind::WebTransport)) {
@@ -287,24 +306,18 @@ impl<'a> Frame<'a> {
     /// It returns [`None`] if the `buffer_reader` does not contain enough bytes
     /// to parse an entire frame.
     ///
-    /// In case [`None`] or [`Err`], `buffer_reader` offset is not advanced, except
-    /// for [`ParseError::UnknownFrame`], which advances it past the discarded frame.
+    /// The offset advances only when a frame is returned.
     pub fn read_from_buffer(
         buffer_reader: &mut BufferReader<'a>,
     ) -> Result<Option<Self>, ParseError> {
         let mut buffer_reader_child = buffer_reader.child();
 
-        match Self::read(&mut *buffer_reader_child) {
-            Ok(Some(frame)) => {
-                buffer_reader_child.commit();
-                Ok(Some(frame))
-            }
-            Err(ParseError::UnknownFrame) => {
-                buffer_reader_child.commit();
-                Err(ParseError::UnknownFrame)
-            }
-            result => result,
+        let frame = Self::read(&mut *buffer_reader_child)?;
+        if frame.is_some() {
+            buffer_reader_child.commit();
         }
+
+        Ok(frame)
     }
 
     /// Writes a [`Frame`] into a [`BytesWriter`].
@@ -695,7 +708,7 @@ mod tests {
             Frame::read_from_buffer(&mut buffer_reader),
             Err(ParseError::UnknownFrame)
         ));
-        assert_eq!(buffer_reader.offset(), buffer.len());
+        assert_eq!(buffer_reader.offset(), 0);
     }
 
     #[test]
@@ -761,7 +774,7 @@ mod tests {
         let mut reader = BufferReader::new(&buffer);
 
         assert!(matches!(
-            Frame::read_from_buffer(&mut reader),
+            Frame::read(&mut reader),
             Err(ParseError::UnknownFrame)
         ));
         assert_eq!(reader.offset(), buffer.len());

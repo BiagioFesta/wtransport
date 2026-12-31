@@ -117,19 +117,13 @@ impl RemoteSettingsStream {
                 Err(driver_error) => return driver_error,
             };
 
-            if sender.borrow().is_none() {
-                if !matches!(frame.kind(), FrameKind::Settings) {
-                    return DriverError::Proto(ErrorCode::MissingSettings);
-                }
-
+            if matches!(frame.kind(), FrameKind::Settings) {
                 let settings = match Settings::with_frame(&frame) {
                     Ok(settings) => settings,
                     Err(error_code) => return DriverError::Proto(error_code),
                 };
 
                 sender.send_replace(Some(settings));
-            } else if !matches!(frame.kind(), FrameKind::Exercise(_)) {
-                return DriverError::Proto(ErrorCode::FrameUnexpected);
             }
         }
     }
