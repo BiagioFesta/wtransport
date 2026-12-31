@@ -112,6 +112,8 @@ pub mod biremote {
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn read_frame_async<'a, R>(
@@ -305,6 +307,8 @@ pub mod bilocal {
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn read_frame_async<'a, R>(
@@ -610,6 +614,7 @@ pub mod uniremote {
                         return Ok(None);
                     }
                     Err(frame::ParseError::UnknownFrame) => {
+                        self.validate_first_frame(None)?;
                         continue;
                     }
                     Err(frame::ParseError::InvalidSessionId) => {
@@ -623,6 +628,8 @@ pub mod uniremote {
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         ///
         /// # Panics
         ///
@@ -644,6 +651,7 @@ pub mod uniremote {
                         return self.validate_frame(frame).map_err(IoReadError::H3);
                     }
                     Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
+                        self.validate_first_frame(None).map_err(IoReadError::H3)?;
                         continue;
                     }
                     Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
@@ -720,7 +728,22 @@ pub mod uniremote {
                 .session_id()
         }
 
+        // RFC 9114 §6.2.1 also applies to frame types we would otherwise skip.
+        fn validate_first_frame(&mut self, kind: Option<FrameKind>) -> Result<(), ErrorCode> {
+            if matches!(self.kind(), StreamKind::Control) && !self.stage.first_frame_done() {
+                if !matches!(kind, Some(FrameKind::Settings)) {
+                    return Err(ErrorCode::MissingSettings);
+                }
+
+                self.stage.set_first_frame();
+            }
+
+            Ok(())
+        }
+
         fn validate_frame<'a>(&mut self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
+            self.validate_first_frame(Some(frame.kind()))?;
+
             match frame.kind() {
                 FrameKind::Data => Err(ErrorCode::FrameUnexpected),
                 FrameKind::Headers => Err(ErrorCode::FrameUnexpected),
@@ -955,6 +978,8 @@ pub mod session {
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn read_frame_async<'a, R>(
@@ -1076,9 +1101,13 @@ pub mod types {
             }
         }
 
+        pub(super) fn first_frame_done(&self) -> bool {
+            self.first_frame_done
+        }
+
         /// Sets the first frame to done.
         ///
-        /// Returns the previous value (false it this is the first frame).
+        /// Returns the previous value (false if this is the first frame).
         #[inline(always)]
         pub(super) fn set_first_frame(&mut self) -> bool {
             std::mem::replace(&mut self.first_frame_done, true)
@@ -1266,6 +1295,40 @@ mod tests {
             .write(&mut buffer)
             .unwrap();
         buffer
+    }
+
+    #[test]
+    fn control_requires_settings_before_unknown_frames() {
+        let mut reader = BufferReader::new(&[0x00, 0x22, 0x00, 0x04, 0x00]);
+        let uniremote::MaybeUpgradeH3::H3(mut stream) =
+            Stream::accept_uni().upgrade(&mut reader).unwrap()
+        else {
+            panic!("stream header is complete");
+        };
+
+        let offset = reader.offset();
+        for _ in 0..2 {
+            assert!(matches!(
+                stream.read_frame_from_buffer(&mut reader),
+                Err(ErrorCode::MissingSettings)
+            ));
+            assert_eq!(reader.offset(), offset);
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn control_requires_settings_before_unknown_frames_async() {
+        let mut reader = &[0x00, 0x22, 0x00, 0x04, 0x00][..];
+        let mut stream = Stream::accept_uni()
+            .upgrade_async(&mut reader)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            stream.read_frame_async(&mut reader).await,
+            Err(IoReadError::H3(ErrorCode::MissingSettings))
+        ));
     }
 
     #[test]

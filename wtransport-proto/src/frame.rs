@@ -181,8 +181,8 @@ impl<'a> Frame<'a> {
     /// to parse an entire frame.
     ///
     /// An unknown frame is consumed whole before [`ParseError::UnknownFrame`] is returned,
-    /// so the next frame can be read right after it. Its payload is limited in size like
-    /// that of any other frame.
+    /// so the next read starts at the following frame. Only known payloads are subject
+    /// to the 4096-byte limit.
     ///
     /// In case [`None`] or [`Err`], `bytes_reader` might be partially read.
     pub fn read<R>(bytes_reader: &mut R) -> Result<Option<Self>, ParseError>
@@ -204,11 +204,12 @@ impl<'a> Frame<'a> {
             Ok(Some(Self::new_webtransport(session_id)))
         } else {
             let payload_len = match bytes_reader.get_varint() {
-                Some(payload_len) => payload_len.into_inner() as usize,
+                Some(payload_len) => usize::try_from(payload_len.into_inner())
+                    .map_err(|_| ParseError::PayloadTooBig)?,
                 None => return Ok(None),
             };
 
-            if payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED {
+            if kind.is_some() && payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED {
                 return Err(ParseError::PayloadTooBig);
             }
 
@@ -226,8 +227,10 @@ impl<'a> Frame<'a> {
     /// Reads a [`Frame`] from a `reader`.
     ///
     /// An unknown frame is consumed whole before [`ParseError::UnknownFrame`] is returned,
-    /// so the next frame can be read right after it. Its payload is limited in size like
-    /// that of any other frame.
+    /// so the next read starts at the following frame. Only known payloads are subject
+    /// to the 4096-byte limit.
+    ///
+    /// Dropping this future mid-frame loses the bytes already read.
     #[cfg(feature = "async")]
     #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
     pub async fn read_async<R>(reader: &mut R) -> Result<Frame<'a>, IoReadError>
@@ -236,45 +239,47 @@ impl<'a> Frame<'a> {
     {
         use crate::bytes::BytesReaderAsync;
 
+        let mid_frame = |error: bytes::IoReadError| match error {
+            bytes::IoReadError::ImmediateFin => bytes::IoReadError::UnexpectedFin,
+            error => error,
+        };
+
         let kind = FrameKind::parse(reader.get_varint().await?);
+        let value = reader.get_varint().await.map_err(mid_frame)?;
 
         if matches!(kind, Some(FrameKind::WebTransport)) {
-            let session_id =
-                SessionId::try_from_varint(reader.get_varint().await.map_err(|e| match e {
-                    bytes::IoReadError::ImmediateFin => bytes::IoReadError::UnexpectedFin,
-                    _ => e,
-                })?)
+            let session_id = SessionId::try_from_varint(value)
                 .map_err(|InvalidSessionId| IoReadError::Parse(ParseError::InvalidSessionId))?;
 
-            Ok(Self::new_webtransport(session_id))
-        } else {
-            let payload_len = reader
-                .get_varint()
-                .await
-                .map_err(|e| match e {
-                    bytes::IoReadError::ImmediateFin => bytes::IoReadError::UnexpectedFin,
-                    _ => e,
-                })?
-                .into_inner() as usize;
+            return Ok(Self::new_webtransport(session_id));
+        }
 
-            if payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED {
-                return Err(IoReadError::Parse(ParseError::PayloadTooBig));
+        let payload_len = value.into_inner();
+        let Some(kind) = kind else {
+            // Discard unsupported frames without allocating their advertised length (RFC 9114 §9).
+            let mut discard = [0; 256];
+            let mut remaining = payload_len;
+
+            while remaining != 0 {
+                let len = remaining.min(discard.len() as u64) as usize;
+                reader
+                    .get_buffer(&mut discard[..len])
+                    .await
+                    .map_err(mid_frame)?;
+                remaining -= len as u64;
             }
 
-            let mut payload = vec![0; payload_len];
+            return Err(IoReadError::Parse(ParseError::UnknownFrame));
+        };
 
-            reader.get_buffer(&mut payload).await.map_err(|e| match e {
-                bytes::IoReadError::ImmediateFin => bytes::IoReadError::UnexpectedFin,
-                _ => e,
-            })?;
-
-            // Unknown frames are discarded only once their payload is consumed (RFC 9114 §9).
-            let kind = kind.ok_or(IoReadError::Parse(ParseError::UnknownFrame))?;
-
-            payload.shrink_to_fit();
-
-            Ok(Self::new(kind, Cow::Owned(payload), None))
+        if payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED as u64 {
+            return Err(IoReadError::Parse(ParseError::PayloadTooBig));
         }
+
+        let mut payload = vec![0; payload_len as usize];
+        reader.get_buffer(&mut payload).await.map_err(mid_frame)?;
+
+        Ok(Self::new(kind, Cow::Owned(payload), None))
     }
 
     /// Reads a [`Frame`] from a [`BufferReader`].
@@ -657,8 +662,8 @@ mod tests {
     #[cfg(feature = "async")]
     #[tokio::test]
     async fn unknown_frame_async() {
-        let mut buffer =
-            Frame::serialize_any(VarInt::from_u32(0x0042_4242), b"This is a test payload");
+        let payload = vec![0; Frame::MAX_PARSE_PAYLOAD_ALLOWED + 1];
+        let mut buffer = Frame::serialize_any(VarInt::from_u32(0x0042_4242), &payload);
         buffer.extend(Frame::serialize_any(FrameKind::Data.id(), b"next"));
         let mut reader = buffer.as_slice();
 
@@ -750,36 +755,29 @@ mod tests {
     }
 
     #[test]
-    fn unknown_frame_payload_too_big() {
-        let mut buffer = Vec::new();
-        buffer.put_varint(VarInt::from_u32(0x0042_4242)).unwrap();
-        buffer
-            .put_varint(VarInt::from_u32(
-                Frame::MAX_PARSE_PAYLOAD_ALLOWED as u32 + 1,
-            ))
-            .unwrap();
+    fn unknown_frame_large() {
+        let payload = vec![0; Frame::MAX_PARSE_PAYLOAD_ALLOWED + 1];
+        let buffer = Frame::serialize_any(VarInt::from_u32(0x22), &payload);
+        let mut reader = BufferReader::new(&buffer);
 
         assert!(matches!(
-            Frame::read_from_buffer(&mut BufferReader::new(&buffer)),
-            Err(ParseError::PayloadTooBig)
+            Frame::read_from_buffer(&mut reader),
+            Err(ParseError::UnknownFrame)
         ));
+        assert_eq!(reader.offset(), buffer.len());
     }
 
     #[cfg(feature = "async")]
     #[tokio::test]
-    async fn unknown_frame_payload_too_big_async() {
-        let mut buffer = Vec::new();
-        buffer.put_varint(VarInt::from_u32(0x0042_4242)).unwrap();
-        buffer
-            .put_varint(VarInt::from_u32(
-                Frame::MAX_PARSE_PAYLOAD_ALLOWED as u32 + 1,
-            ))
-            .unwrap();
+    async fn truncated_unknown_frame_is_not_a_clean_fin() {
+        let buffer = Frame::serialize_any(VarInt::from_u32(0x22), &[0; 257]);
 
-        assert!(matches!(
-            Frame::read_async(&mut &*buffer).await,
-            Err(IoReadError::Parse(ParseError::PayloadTooBig)),
-        ));
+        for len in 1..buffer.len() {
+            assert!(matches!(
+                Frame::read_async(&mut &buffer[..len]).await,
+                Err(IoReadError::IO(bytes::IoReadError::UnexpectedFin))
+            ));
+        }
     }
 
     mod utils {
