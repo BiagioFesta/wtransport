@@ -614,3 +614,113 @@ impl From<quinn::ReadError> for StreamReadError {
 pub mod connect;
 pub mod qpack;
 pub mod settings;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use wtransport_proto::bytes::AsyncRead;
+    use wtransport_proto::frame::FrameKind;
+    use wtransport_proto::stream::uniremote::StreamUniRemoteH3;
+    use wtransport_proto::stream::uniremote::StreamUniRemoteQuic;
+
+    #[tokio::test]
+    async fn control_stream_future_resumes_settings_frame_after_cancelled_run() {
+        // SETTINGS with QPACK max table capacity 0: type, length, payload.
+        let bytes = [0x04, 0x02, 0x01, 0x00];
+        for split in [1, 2, bytes.len() - 1] {
+            utils::assert_resumes(&bytes, split, |mut stream, mut reader| async move {
+                let frame = stream.read_frame_async(&mut reader).await.unwrap();
+                assert!(matches!(frame.kind(), FrameKind::Settings));
+                assert_eq!(frame.payload(), [0x01, 0x00]);
+                DriverError::NotConnected
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn control_stream_future_skips_unknown_frame_after_cancelled_run() {
+        // SETTINGS, unknown extension frame 0x22, then GREASE frame 0x21.
+        let bytes = [0x04, 0x00, 0x22, 0x01, 0xaa, 0x21, 2, b'o', b'k'];
+        utils::assert_resumes(&bytes, 4, |mut stream, mut reader| async move {
+            let frame = stream.read_frame_async(&mut reader).await.unwrap();
+            assert!(matches!(frame.kind(), FrameKind::Settings));
+            let frame = stream.read_frame_async(&mut reader).await.unwrap();
+            assert!(matches!(frame.kind(), FrameKind::Exercise(_)));
+            assert_eq!(frame.payload(), b"ok");
+            DriverError::NotConnected
+        })
+        .await;
+    }
+
+    mod utils {
+        use super::*;
+        use std::io;
+
+        pub(super) struct GatedReader {
+            bytes: Vec<u8>,
+            position: usize,
+            available: Arc<AtomicUsize>,
+            consumed: Arc<AtomicUsize>,
+        }
+
+        impl AsyncRead for GatedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                let available = self.available.load(Ordering::SeqCst).min(self.bytes.len());
+                if self.position >= available {
+                    return Poll::Pending;
+                }
+                let len = (available - self.position).min(buf.len());
+                buf[..len].copy_from_slice(&self.bytes[self.position..self.position + len]);
+                self.position += len;
+                self.consumed.fetch_add(len, Ordering::SeqCst);
+                Poll::Ready(Ok(len))
+            }
+        }
+
+        pub(super) async fn assert_resumes<F, Fut>(bytes: &[u8], split: usize, read: F)
+        where
+            F: FnOnce(StreamUniRemoteH3, GatedReader) -> Fut,
+            Fut: Future<Output = DriverError> + Send + 'static,
+        {
+            let mut header = &[0x00_u8][..];
+            let stream = StreamUniRemoteQuic::accept_uni()
+                .upgrade_async(&mut header)
+                .await
+                .unwrap();
+            let available = Arc::new(AtomicUsize::new(split));
+            let consumed = Arc::new(AtomicUsize::new(0));
+            let reader = GatedReader {
+                bytes: bytes.to_vec(),
+                position: 0,
+                available: Arc::clone(&available),
+                consumed: Arc::clone(&consumed),
+            };
+            let mut control = ControlStreamFuture::default();
+            control.set(read(stream, reader));
+
+            assert!(poll_once(control.run()).await.is_pending());
+            assert_eq!(consumed.load(Ordering::SeqCst), split);
+            available.store(bytes.len(), Ordering::SeqCst);
+            let Poll::Ready(error) = poll_once(control.run()).await else {
+                panic!("resumed run must complete at split {split}");
+            };
+            assert!(matches!(error, DriverError::NotConnected));
+        }
+
+        async fn poll_once<F>(future: F) -> Poll<F::Output>
+        where
+            F: Future,
+        {
+            let mut future = std::pin::pin!(future);
+            std::future::poll_fn(|cx| Poll::Ready(Future::poll(future.as_mut(), cx))).await
+        }
+    }
+}
