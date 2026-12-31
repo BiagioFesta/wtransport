@@ -607,6 +607,10 @@ pub fn build_native_cert_store() -> RootCertStore {
 fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "ring")]
     {
+        #[allow(
+            deprecated,
+            reason = "The ring feature explicitly selects this provider"
+        )]
         rustls::crypto::ring::default_provider()
     }
 
