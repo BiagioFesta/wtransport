@@ -23,6 +23,9 @@ use crate::bytes::AsyncWrite;
 #[cfg(feature = "async")]
 use crate::bytes;
 
+#[cfg(feature = "async")]
+use crate::stream_header::ReadAsyncOutcome;
+
 /// An error during stream I/O read operation.
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
@@ -547,6 +550,11 @@ pub mod uniremote {
         }
 
         /// Upgrades to an HTTP3 stream.
+        ///
+        /// Returns [`IoReadError::H3`] wrapping [`ErrorCode::StreamCreation`] for both an
+        /// unknown extension stream type and a push stream. Unknown extensions are not
+        /// connection errors (RFC 9114 §6.2), whereas a push stream is a protocol error.
+        /// Use [`Self::upgrade_async_or_unknown`] to distinguish them.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn upgrade_async<R>(
@@ -556,11 +564,37 @@ pub mod uniremote {
         where
             R: AsyncRead + Unpin + ?Sized,
         {
-            match StreamHeader::read_async(reader).await {
-                Ok(stream_header) => Ok(StreamUniRemoteH3 {
+            match self.upgrade_async_or_unknown(reader).await? {
+                Some(stream) => Ok(stream),
+                None => Err(IoReadError::H3(ErrorCode::StreamCreation)),
+            }
+        }
+
+        /// Upgrades or ignores unknown extension stream types.
+        ///
+        /// Returns [`None`] only for unknown extension types, which RFC 9114 allows
+        /// an endpoint to ignore. This crate has no push support: a push stream is a
+        /// protocol error, not an unknown extension, and returns
+        /// `Err(IoReadError::H3(ErrorCode::StreamCreation))` ([`IoReadError::H3`] wrapping
+        /// [`ErrorCode::StreamCreation`]).
+        #[cfg(feature = "async")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+        pub async fn upgrade_async_or_unknown<R>(
+            self,
+            reader: &mut R,
+        ) -> Result<Option<StreamUniRemoteH3>, IoReadError>
+        where
+            R: AsyncRead + Unpin + ?Sized,
+        {
+            match StreamHeader::read_async_outcome(reader).await {
+                Ok(ReadAsyncOutcome::Header(stream_header)) => Ok(Some(StreamUniRemoteH3 {
                     kind: self.kind,
                     stage: H3::new(Some(stream_header)),
-                }),
+                })),
+
+                Ok(ReadAsyncOutcome::Unknown) => Ok(None),
+
+                Ok(ReadAsyncOutcome::Push) => Err(IoReadError::H3(ErrorCode::StreamCreation)),
 
                 Err(stream_header::IoReadError::Parse(
                     stream_header::ParseError::UnknownStream,
@@ -1260,5 +1294,37 @@ mod tests {
         let frame = stream.read_frame_async(&mut reader).await.unwrap();
         assert!(matches!(frame.kind(), FrameKind::Exercise(_)));
         assert_eq!(frame.payload(), &[42]);
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn uni_remote_upgrade_distinguishes_push_from_unknown() {
+        let mut push = &[0x01][..];
+        assert!(matches!(
+            Stream::accept_uni()
+                .upgrade_async_or_unknown(&mut push)
+                .await,
+            Err(IoReadError::H3(ErrorCode::StreamCreation))
+        ));
+
+        let mut push = &[0x01][..];
+        assert!(matches!(
+            Stream::accept_uni().upgrade_async(&mut push).await,
+            Err(IoReadError::H3(ErrorCode::StreamCreation))
+        ));
+
+        let mut unknown = &[0x3f][..];
+        assert!(matches!(
+            Stream::accept_uni()
+                .upgrade_async_or_unknown(&mut unknown)
+                .await,
+            Ok(None)
+        ));
+
+        let mut unknown = &[0x3f][..];
+        assert!(matches!(
+            Stream::accept_uni().upgrade_async(&mut unknown).await,
+            Err(IoReadError::H3(ErrorCode::StreamCreation))
+        ));
     }
 }

@@ -16,6 +16,13 @@ use crate::bytes::AsyncWrite;
 #[cfg(feature = "async")]
 use crate::bytes;
 
+#[cfg(feature = "async")]
+pub(crate) enum ReadAsyncOutcome {
+    Header(StreamHeader),
+    Push,
+    Unknown,
+}
+
 /// Error stream header parsing.
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -163,11 +170,31 @@ impl StreamHeader {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
+        match Self::read_async_outcome(reader).await? {
+            ReadAsyncOutcome::Header(stream_header) => Ok(stream_header),
+            ReadAsyncOutcome::Push | ReadAsyncOutcome::Unknown => {
+                Err(IoReadError::Parse(ParseError::UnknownStream))
+            }
+        }
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) async fn read_async_outcome<R>(
+        reader: &mut R,
+    ) -> Result<ReadAsyncOutcome, IoReadError>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
         use crate::bytes::BytesReaderAsync;
 
         let kind_id = reader.get_varint().await?;
-        let kind =
-            StreamKind::parse(kind_id).ok_or(IoReadError::Parse(ParseError::UnknownStream))?;
+        let kind = match StreamKind::parse(kind_id) {
+            Some(kind) => kind,
+            None if kind_id == stream_type_ids::PUSH_STREAM => {
+                return Ok(ReadAsyncOutcome::Push);
+            }
+            None => return Ok(ReadAsyncOutcome::Unknown),
+        };
 
         let session_id = if matches!(kind, StreamKind::WebTransport) {
             let session_id =
@@ -182,7 +209,7 @@ impl StreamHeader {
             None
         };
 
-        Ok(Self::new(kind, session_id))
+        Ok(ReadAsyncOutcome::Header(Self::new(kind, session_id)))
     }
 
     /// Reads a [`StreamHeader`] from a [`BufferReader`].
@@ -326,6 +353,8 @@ mod stream_type_ids {
     use crate::varint::VarInt;
 
     pub const CONTROL_STREAM: VarInt = VarInt::from_u32(0x0);
+    #[cfg(feature = "async")]
+    pub const PUSH_STREAM: VarInt = VarInt::from_u32(0x01);
     pub const QPACK_ENCODER_STREAM: VarInt = VarInt::from_u32(0x02);
     pub const QPACK_DECODER_STREAM: VarInt = VarInt::from_u32(0x03);
     pub const WEBTRANSPORT_STREAM: VarInt = VarInt::from_u32(0x54);
