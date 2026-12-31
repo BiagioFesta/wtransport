@@ -1,5 +1,6 @@
 use crate::driver::streams::unilocal::StreamUniLocalH3;
 use crate::driver::streams::uniremote::StreamUniRemoteH3;
+use crate::driver::streams::ControlStreamFuture;
 use crate::driver::streams::ProtoReadError;
 use crate::driver::streams::ProtoWriteError;
 use crate::driver::DriverError;
@@ -76,25 +77,26 @@ impl LocalSettingsStream {
 }
 
 pub struct RemoteSettingsStream {
-    stream: Option<StreamUniRemoteH3>,
+    reader: ControlStreamFuture,
     settings: watch::Sender<Option<Settings>>,
 }
 
 impl RemoteSettingsStream {
     pub fn empty() -> Self {
         Self {
-            stream: None,
+            reader: ControlStreamFuture::default(),
             settings: watch::channel(None).0,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.stream.is_none()
+        self.reader.is_empty()
     }
 
     pub fn set_stream(&mut self, stream: StreamUniRemoteH3) {
         assert!(matches!(stream.kind(), StreamKind::Control));
-        self.stream = Some(stream);
+        self.reader
+            .set(Self::read_settings(stream, self.settings.clone()));
     }
 
     pub fn subscribe(&self) -> RemoteSettingsWatcher {
@@ -102,13 +104,20 @@ impl RemoteSettingsStream {
     }
 
     pub async fn run(&mut self) -> DriverError {
+        self.reader.run().await
+    }
+
+    async fn read_settings(
+        mut stream: StreamUniRemoteH3,
+        sender: watch::Sender<Option<Settings>>,
+    ) -> DriverError {
         loop {
-            let frame = match self.read_frame().await {
+            let frame = match Self::read_frame(&mut stream).await {
                 Ok(frame) => frame,
                 Err(driver_error) => return driver_error,
             };
 
-            if self.settings.borrow().is_none() {
+            if sender.borrow().is_none() {
                 if !matches!(frame.kind(), FrameKind::Settings) {
                     return DriverError::Proto(ErrorCode::MissingSettings);
                 }
@@ -118,18 +127,14 @@ impl RemoteSettingsStream {
                     Err(error_code) => return DriverError::Proto(error_code),
                 };
 
-                self.settings.send_replace(Some(settings));
+                sender.send_replace(Some(settings));
             } else if !matches!(frame.kind(), FrameKind::Exercise(_)) {
                 return DriverError::Proto(ErrorCode::FrameUnexpected);
             }
         }
     }
 
-    async fn read_frame<'a>(&mut self) -> Result<Frame<'a>, DriverError> {
-        let Some(stream) = self.stream.as_mut() else {
-            return pending().await;
-        };
-
+    async fn read_frame(stream: &mut StreamUniRemoteH3) -> Result<Frame<'static>, DriverError> {
         match stream.read_frame().await {
             Ok(frame) => Ok(frame),
             Err(ProtoReadError::H3(error_code)) => Err(DriverError::Proto(error_code)),

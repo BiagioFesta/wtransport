@@ -1,41 +1,41 @@
+use crate::driver::streams::session::StreamSession;
+use crate::driver::streams::ControlStreamFuture;
+use crate::driver::streams::ProtoReadError;
+use crate::driver::DriverError;
+use crate::error::ApplicationClose;
 use tracing::debug;
 use wtransport_proto::bytes::IoReadError;
-use wtransport_proto::capsule::capsules;
+use wtransport_proto::capsule::capsules::CloseWebTransportSession;
 use wtransport_proto::capsule::Capsule;
-use wtransport_proto::capsule::{self};
+use wtransport_proto::capsule::CapsuleKind;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::FrameKind;
 use wtransport_proto::varint::VarInt;
 
-use super::session::StreamSession;
-use super::ProtoReadError;
-use crate::driver::DriverError;
-use crate::error::ApplicationClose;
-use std::future::pending;
-
 pub struct ConnectStream {
-    stream: Option<StreamSession>,
+    reader: ControlStreamFuture,
 }
 
 impl ConnectStream {
     pub fn empty() -> Self {
-        Self { stream: None }
+        Self {
+            reader: ControlStreamFuture::default(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.stream.is_none()
+        self.reader.is_empty()
     }
 
     pub fn set_stream(&mut self, stream: StreamSession) {
-        self.stream = Some(stream);
+        self.reader.set(Self::read_capsules(stream));
     }
 
     pub async fn run(&mut self) -> DriverError {
-        let stream = match self.stream.as_mut() {
-            Some(stream) => stream,
-            None => pending().await,
-        };
+        self.reader.run().await
+    }
 
+    async fn read_capsules(mut stream: StreamSession) -> DriverError {
         loop {
             return match stream.read_frame().await {
                 Ok(frame) => {
@@ -46,10 +46,7 @@ impl ConnectStream {
 
                     let capsule = match Capsule::with_frame(&frame) {
                         Some(capsule)
-                            if matches!(
-                                capsule.kind(),
-                                capsule::CapsuleKind::CloseWebTransportSession
-                            ) =>
+                            if matches!(capsule.kind(), CapsuleKind::CloseWebTransportSession) =>
                         {
                             capsule
                         }
@@ -65,17 +62,13 @@ impl ConnectStream {
                         }
                     };
 
-                    let close_session =
-                        match capsules::CloseWebTransportSession::with_capsule(&capsule) {
-                            Ok(close_session) => close_session,
-                            Err(error_code) => return DriverError::Proto(error_code),
-                        };
+                    let close_session = match CloseWebTransportSession::with_capsule(&capsule) {
+                        Ok(close_session) => close_session,
+                        Err(error_code) => return DriverError::Proto(error_code),
+                    };
 
                     // reset right away to avoid receiving additional data which requires resetting with ErrorCode::Message.
-                    self.stream
-                        .take()
-                        .unwrap()
-                        .reset(ErrorCode::NoError.to_code());
+                    stream.reset(ErrorCode::NoError.to_code());
 
                     DriverError::ApplicationClosed(ApplicationClose::new(
                         close_session.error_code(),
