@@ -245,7 +245,6 @@ mod worker {
     use crate::driver::streams::ProtoReadError;
     use crate::driver::streams::ProtoWriteError;
     use crate::driver::utils::TrySendError;
-    use std::future::Future;
     use streams::connect::ConnectStream;
     use tokio::task::JoinSet;
     use utils::varint_w2q;
@@ -268,10 +267,6 @@ mod worker {
         remote_qpack_enc_stream: RemoteQPackEncStream,
         remote_qpack_dec_stream: RemoteQPackDecStream,
         connect_stream: ConnectStream,
-        /// Tasks reading the first bytes of incoming streams. Owned by the worker, so
-        /// they are aborted with it: otherwise a peer that never completes those bytes
-        /// leaves a task holding the stream, and so the QUIC connection, open forever.
-        stream_tasks: JoinSet<()>,
     }
 
     impl Worker {
@@ -297,7 +292,6 @@ mod worker {
                 remote_qpack_enc_stream: RemoteQPackEncStream::empty(),
                 remote_qpack_dec_stream: RemoteQPackDecStream::empty(),
                 connect_stream: ConnectStream::empty(),
-                stream_tasks: JoinSet::new(),
             }
         }
 
@@ -340,23 +334,32 @@ mod worker {
                 () = driver_result.closed() => return Err(DriverError::NotConnected),
             }
 
+            let mut stream_tasks = JoinSet::new();
+
             loop {
                 tokio::select! {
-                    result = Self::accept_uni(&self.quic_connection,
-                                              &ready_uni_h3_streams.0,
-                                              &self.ready_uni_wt_streams) => {
-                        self.stream_tasks.spawn(result?);
+                    slot = ready_uni_h3_streams.0.clone().reserve_owned() => {
+                        trace!("H3 uni queue capacity: {}", ready_uni_h3_streams.0.capacity());
+                        stream_tasks.spawn(Self::accept_uni(
+                            self.quic_connection.clone(),
+                            slot.expect("Receiver cannot be dropped"),
+                            self.ready_uni_wt_streams.clone(),
+                        ));
                     }
 
-                    result = Self::accept_bi(&self.quic_connection,
-                                             &ready_bi_h3_streams.0,
-                                             &self.ready_bi_wt_streams) => {
-                        self.stream_tasks.spawn(result?);
+                    slot = ready_bi_h3_streams.0.clone().reserve_owned() => {
+                        trace!("H3 bi queue capacity: {}", ready_bi_h3_streams.0.capacity());
+                        stream_tasks.spawn(Self::accept_bi(
+                            self.quic_connection.clone(),
+                            slot.expect("Receiver cannot be dropped"),
+                            self.ready_bi_wt_streams.clone(),
+                        ));
                     }
 
-                    // Reaps finished tasks. A panic in one concerns only its own stream, so
-                    // it is ignored.
-                    Some(_) = self.stream_tasks.join_next() => {}
+                    Some(result) = stream_tasks.join_next() => match result {
+                        Ok(result) => result?,
+                        Err(error) => tracing::error!("Incoming stream task failed: {error}"),
+                    },
 
                     result = Self::accept_datagram(&self.quic_connection,
                                                    &self.ready_datagrams) => {
@@ -425,33 +428,24 @@ mod worker {
             self.local_settings_stream.send_settings().await
         }
 
-        /// Accepts a unidirectional stream, returning a future, for the caller to spawn,
-        /// that reads its header.
         async fn accept_uni(
-            quic_connection: &quinn::Connection,
-            ready_uni_h3_streams: &mpsc::Sender<Result<StreamUniRemoteH3, DriverError>>,
-            ready_uni_wt_streams: &mpsc::Sender<StreamUniRemoteWT>,
-        ) -> Result<impl Future<Output = ()> + Send + 'static, DriverError> {
-            trace!("H3 uni queue capacity: {}", ready_uni_h3_streams.capacity());
-            let h3_slot = ready_uni_h3_streams
-                .clone()
-                .reserve_owned()
+            quic_connection: quinn::Connection,
+            h3_slot: mpsc::OwnedPermit<Result<StreamUniRemoteH3, DriverError>>,
+            ready_uni_wt_streams: mpsc::Sender<StreamUniRemoteWT>,
+        ) -> Result<(), DriverError> {
+            let wt_slot = ready_uni_wt_streams
+                .reserve()
                 .await
-                .expect("Receiver cannot be dropped");
+                .map_err(|_| DriverError::NotConnected)?;
 
-            let wt_slot = match ready_uni_wt_streams.clone().reserve_owned().await {
-                Ok(wt_slot) => wt_slot,
-                Err(mpsc::error::SendError(_)) => return Err(DriverError::NotConnected),
-            };
-
-            let stream_quic = Stream::accept_uni(quic_connection)
+            let stream_quic = Stream::accept_uni(&quic_connection)
                 .await
                 .ok_or(DriverError::NotConnected)?;
 
             let stream_id = stream_quic.id();
             debug!("New incoming uni stream ({})", stream_id);
 
-            Ok(async move {
+            async move {
                 let stream_h3 = match stream_quic.upgrade().await {
                     Ok(stream_h3) => stream_h3,
                     Err(ProtoReadError::H3(error_code)) => {
@@ -473,38 +467,30 @@ mod worker {
                     h3_slot.send(Ok(stream_h3));
                 }
             }
-            .instrument(debug_span!("Stream", "id={}", stream_id)))
+            .instrument(debug_span!("Stream", "id={}", stream_id))
+            .await;
+
+            Ok(())
         }
 
-        /// Accepts a bidirectional stream, returning a future, for the caller to spawn,
-        /// that reads its first frame.
         async fn accept_bi(
-            quic_connection: &quinn::Connection,
-            ready_bi_h3_streams: &mpsc::Sender<
-                Result<(StreamBiRemoteH3, Frame<'static>), DriverError>,
-            >,
-            ready_bi_wt_streams: &mpsc::Sender<StreamBiRemoteWT>,
-        ) -> Result<impl Future<Output = ()> + Send + 'static, DriverError> {
-            trace!("H3 bi queue capacity: {}", ready_bi_h3_streams.capacity());
-            let h3_slot = ready_bi_h3_streams
-                .clone()
-                .reserve_owned()
+            quic_connection: quinn::Connection,
+            h3_slot: mpsc::OwnedPermit<Result<(StreamBiRemoteH3, Frame<'static>), DriverError>>,
+            ready_bi_wt_streams: mpsc::Sender<StreamBiRemoteWT>,
+        ) -> Result<(), DriverError> {
+            let wt_slot = ready_bi_wt_streams
+                .reserve()
                 .await
-                .expect("Receiver cannot be dropped");
+                .map_err(|_| DriverError::NotConnected)?;
 
-            let wt_slot = match ready_bi_wt_streams.clone().reserve_owned().await {
-                Ok(wt_slot) => wt_slot,
-                Err(mpsc::error::SendError(_)) => return Err(DriverError::NotConnected),
-            };
-
-            let stream_quic = Stream::accept_bi(quic_connection)
+            let stream_quic = Stream::accept_bi(&quic_connection)
                 .await
                 .ok_or(DriverError::NotConnected)?;
 
             let stream_id = stream_quic.id();
             debug!("New incoming bi stream ({})", stream_id);
 
-            Ok(async move {
+            async move {
                 let mut stream_h3 = stream_quic.upgrade();
 
                 let frame = loop {
@@ -537,7 +523,10 @@ mod worker {
                     }
                 }
             }
-            .instrument(debug_span!("Stream", "id={}", stream_id)))
+            .instrument(debug_span!("Stream", "id={}", stream_id))
+            .await;
+
+            Ok(())
         }
 
         async fn accept_datagram(
