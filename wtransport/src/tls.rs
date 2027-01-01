@@ -605,7 +605,7 @@ pub fn build_native_cert_store() -> RootCertStore {
     root_store
 }
 
-fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "ring")]
     {
         #[allow(

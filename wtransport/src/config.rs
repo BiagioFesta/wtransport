@@ -484,18 +484,14 @@ impl ServerConfigBuilder<states::WantsIdentity> {
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
-    /// Allows for manual configuration of a custom TLS setup using a provided
-    /// [`rustls::ServerConfig`], which must support
-    /// [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`]. A suitable configuration
-    /// can be obtained using the `ring` crypto provider with a set of versions containing
-    /// [`rustls::version::TLS13`].
+    /// Sets a custom TLS server configuration.
     ///
-    /// This method is provided for advanced users who need fine-grained control over the
-    /// TLS configuration. It allows you to pass a preconfigured [`rustls::ServerConfig`]
-    /// instance to customize the TLS settings according to your specific requirements.
+    /// The configuration must enable [`rustls::version::TLS13`], include a
+    /// QUIC-compatible [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`], and
+    /// set [`rustls::ServerConfig::max_early_data_size`] to `0` or `u32::MAX`.
+    /// [`try_build`](ServerConfigBuilder::try_build) validates these requirements.
     ///
-    /// Generally, it is recommended to use the [`with_identity`](Self::with_identity) method
-    /// to configure TLS with safe defaults and an TLS [`Identity`].
+    /// For most use cases, prefer [`with_identity`](Self::with_identity).
     ///
     /// # Example
     ///
@@ -578,20 +574,11 @@ impl ServerConfigBuilder<states::WantsIdentity> {
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
-    /// Configures the server with both a custom TLS configuration and a custom QUIC transport
-    /// configuration.
+    /// Sets custom TLS and transport configurations.
     ///
-    /// This method is designed for advanced users who require full control over both the TLS
-    /// and transport settings. It allows you to pass a preconfigured [`TlsServerConfig`] and
-    /// a custom [`QuicTransportConfig`] to fine-tune both layers of the server configuration.
-    ///
-    /// # Parameters
-    ///
-    /// - `tls_config`: A custom [`TlsServerConfig`] instance that allows you to specify
-    ///   detailed TLS settings, such as ciphersuites, certificate verification, and more. It must
-    ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
-    /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
-    ///   various QUIC transport-layer settings according to your requirements.
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ServerConfigBuilder::with_custom_tls).
+    /// `quic_transport_config` customizes QUIC transport settings.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
@@ -635,30 +622,47 @@ impl ServerConfigBuilder<states::WantsIdentity> {
 }
 
 impl ServerConfigBuilder<states::WantsTransportConfigServer> {
-    /// Completes configuration process.
+    /// Builds the server configuration.
     ///
     /// # Panics
     ///
-    /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
+    /// Panics if the TLS configuration cannot be used for QUIC. See
+    /// [`Self::try_build`].
     #[must_use]
     pub fn build(self) -> ServerConfig {
-        let crypto: Arc<quinn::crypto::rustls::QuicServerConfig> = Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(self.0.tls_config)
-                .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-        );
+        self.try_build()
+            .expect("invalid TLS configuration for QUIC")
+    }
 
-        let mut quic_config = quinn::ServerConfig::with_crypto(crypto);
+    /// Validates and builds the server configuration.
+    ///
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ServerConfigBuilder::with_custom_tls).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the TLS configuration cannot be used for QUIC.
+    pub fn try_build(self) -> Result<ServerConfig, rustls::Error> {
+        let initial_suite = self.0.tls_config.quic_initial_suite()?;
+        let tls_config = Arc::new(self.0.tls_config);
+        let crypto =
+            quinn::crypto::rustls::QuicServerConfig::with_initial(tls_config, initial_suite)
+                .map_err(|_| {
+                    rustls::Error::General("QUIC requires TLS13_AES_128_GCM_SHA256".into())
+                })?;
+
+        let mut quic_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
 
         quic_config.transport_config(Arc::new(self.0.transport_config));
         quic_config.migration(self.0.migration);
 
-        ServerConfig {
+        Ok(ServerConfig {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: self.0.endpoint_config,
             quic_config,
             session_establishment_timeout: ServerConfig::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT,
             max_pending_sessions: ServerConfig::DEFAULT_MAX_PENDING_SESSIONS,
-        }
+        })
     }
 
     /// Maximum duration of inactivity to accept before timing out the connection.
@@ -1045,18 +1049,14 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, endpoint_config, transport_config)
     }
 
-    /// Allows for manual configuration of a custom TLS setup using a provided
-    /// [`rustls::ClientConfig`], which must support
-    /// [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`]. A suitable configuration
-    /// can be obtained using the `ring` crypto provider with a set of versions containing
-    /// [`rustls::version::TLS13`].
+    /// Sets a custom TLS client configuration.
     ///
-    /// This method is provided for advanced users who need fine-grained control over the
-    /// TLS configuration. It allows you to pass a preconfigured [`rustls::ClientConfig`]
-    /// instance to customize the TLS settings according to your specific requirements.
+    /// The configuration must enable [`rustls::version::TLS13`] and include a
+    /// QUIC-compatible [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`].
+    /// [`try_build`](ClientConfigBuilder::try_build) validates these requirements.
     ///
-    /// For most use cases, it is recommended to use the [`with_native_certs`](Self::with_native_certs)
-    /// method to configure TLS with safe defaults.
+    /// For most use cases, prefer
+    /// [`with_native_certs`](Self::with_native_certs).
     pub fn with_custom_tls(
         self,
         tls_config: TlsClientConfig,
@@ -1105,20 +1105,11 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
-    /// Configures the client with both a custom TLS configuration and a custom QUIC transport
-    /// configuration.
+    /// Sets custom TLS and transport configurations.
     ///
-    /// This method is designed for advanced users who require full control over both the TLS
-    /// and transport settings. It allows you to pass a preconfigured [`TlsClientConfig`] and
-    /// a custom [`QuicTransportConfig`] to fine-tune both layers of the server configuration.
-    ///
-    /// # Parameters
-    ///
-    /// - `tls_config`: A custom [`TlsClientConfig`] instance that allows you to specify
-    ///   detailed TLS settings, such as ciphersuites, certificate verification, and more. It must
-    ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
-    /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
-    ///   various QUIC transport-layer settings according to your requirements.
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ClientConfigBuilder::with_custom_tls).
+    /// `quic_transport_config` customizes QUIC transport settings.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
@@ -1161,25 +1152,44 @@ impl ClientConfigBuilder<states::WantsRootStore> {
 }
 
 impl ClientConfigBuilder<states::WantsTransportConfigClient> {
-    /// Completes configuration process.
+    /// Builds the client configuration.
     ///
     /// # Panics
     ///
-    /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
+    /// Panics if the TLS configuration cannot be used for QUIC. See
+    /// [`Self::try_build`].
     #[must_use]
     pub fn build(self) -> ClientConfig {
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(self.0.tls_config)
-            .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing");
+        self.try_build()
+            .expect("invalid TLS configuration for QUIC")
+    }
+
+    /// Validates and builds the client configuration.
+    ///
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ClientConfigBuilder::with_custom_tls).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the TLS configuration cannot be used for QUIC.
+    pub fn try_build(self) -> Result<ClientConfig, rustls::Error> {
+        let initial_suite = self.0.tls_config.check_quic()?;
+        let tls_config = Arc::new(self.0.tls_config);
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::with_initial(tls_config, initial_suite)
+                .map_err(|_| {
+                    rustls::Error::General("QUIC requires TLS13_AES_128_GCM_SHA256".into())
+                })?;
 
         let mut quic_config = quinn::ClientConfig::new(Arc::new(crypto));
         quic_config.transport_config(Arc::new(self.0.transport_config));
 
-        ClientConfig {
+        Ok(ClientConfig {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: self.0.endpoint_config,
             quic_config,
             dns_resolver: self.0.dns_resolver,
-        }
+        })
     }
 
     /// Maximum duration of inactivity to accept before timing out the connection.
@@ -1370,5 +1380,157 @@ impl Debug for InvalidIdleTimeout {
 impl Display for InvalidIdleTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Debug::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClientConfig;
+    use super::ServerConfig;
+    use crate::tls::default_crypto_provider;
+
+    #[test]
+    fn client_try_build_rejects_missing_initial_suite() {
+        let tls_config =
+            utils::client_tls_config(utils::provider_without_aes128(), utils::TLS13_ONLY);
+        let result = ClientConfig::builder()
+            .with_bind_default()
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn server_try_build_rejects_missing_initial_suite() {
+        let tls_config =
+            utils::server_tls_config(utils::provider_without_aes128(), utils::TLS13_ONLY);
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn client_try_build_rejects_tls12_only() {
+        let tls_config = utils::client_tls_config(default_crypto_provider(), utils::TLS12_ONLY);
+        let result = ClientConfig::builder()
+            .with_bind_default()
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn server_try_build_rejects_tls12_only() {
+        let tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS12_ONLY);
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn client_try_build_accepts_tls13_versions() {
+        for versions in utils::VALID_VERSIONS {
+            let result = ClientConfig::builder()
+                .with_bind_default()
+                .with_custom_tls(utils::client_tls_config(
+                    default_crypto_provider(),
+                    versions,
+                ))
+                .try_build();
+
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn server_try_build_accepts_tls13_versions() {
+        for versions in utils::VALID_VERSIONS {
+            let result = ServerConfig::builder()
+                .with_bind_default(4433)
+                .with_custom_tls(utils::server_tls_config(
+                    default_crypto_provider(),
+                    versions,
+                ))
+                .try_build();
+
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn server_try_build_accepts_max_early_data_size() {
+        let mut tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS13_ONLY);
+        tls_config.max_early_data_size = u32::MAX;
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn server_try_build_rejects_invalid_early_data_size() {
+        let mut tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS13_ONLY);
+        tls_config.max_early_data_size = 1024;
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    mod utils {
+        use crate::config::TlsClientConfig;
+        use crate::config::TlsServerConfig;
+        use crate::tls::default_crypto_provider;
+        use rustls::SupportedProtocolVersion;
+        use std::sync::Arc;
+
+        pub(super) const TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        pub(super) const TLS12_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        pub(super) const VALID_VERSIONS: [&[&SupportedProtocolVersion]; 2] = [
+            TLS13_ONLY,
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+        ];
+
+        pub(super) fn provider_without_aes128() -> rustls::crypto::CryptoProvider {
+            let mut provider = default_crypto_provider();
+            provider
+                .cipher_suites
+                .retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+            provider
+        }
+
+        pub(super) fn client_tls_config(
+            provider: rustls::crypto::CryptoProvider,
+            versions: &[&'static SupportedProtocolVersion],
+        ) -> TlsClientConfig {
+            TlsClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+        }
+
+        pub(super) fn server_tls_config(
+            provider: rustls::crypto::CryptoProvider,
+            versions: &[&'static SupportedProtocolVersion],
+        ) -> TlsServerConfig {
+            TlsServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()))
+        }
     }
 }

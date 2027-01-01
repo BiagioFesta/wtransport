@@ -33,7 +33,7 @@ bytes = "1.4.0"
 pem = "3.0.4"
 quinn = { version = "0.11.6", default-features = false, features = ["runtime-tokio"] }
 rcgen = { version = "0.14.5", default-features = false, optional = true }
-rustls = { version = "0.23.23", default-features = false }
+rustls = { version = "0.23.48", default-features = false }
 rustls-native-certs = "0.8.0"
 rustls-pki-types = "1.13.2"
 sha2 = "0.11.0"
@@ -50,6 +50,7 @@ x509-parser = "0.18.1"
 anyhow = "1.0.71"
 axum = "0.7.1"
 hyper = "1.0.1"
+rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
 tokio = { version = "1.28.1", default-features = false, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
 
@@ -89,6 +90,7 @@ allowed_external_types = [
     "quinn_proto::connection::ConnectionError",
     "rustls",
     "rustls::client::client_conn::ClientConfig",
+    "rustls::error::Error",
     "rustls::server::server_conn::ServerConfig",
     "rustls::verify::ServerCertVerifier",
     "rustls::webpki::anchors::RootCertStore",
