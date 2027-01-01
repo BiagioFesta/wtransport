@@ -659,9 +659,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 /// The caller must supply a TLS root store configuration for server certificate validation.
 /// The following options are mutually exclusive:
 ///
-/// - [`with_native_certs`](ClientConfigBuilder::with_native_certs): configures to use
-///   root certificates found in the platform's native certificate store. This is the *default*
-///   configuration as it uses root store installed on the current machine.
+/// - [`with_native_certs`](ClientConfigBuilder::with_native_certs): uses the platform's
+///   trusted roots by default. `SSL_CERT_FILE` and `SSL_CERT_DIR` can override them.
 /// - [`with_server_certificate_hashes`][cert_hashes]: configures the client to accept
 ///   *some* certificates mapped to hashes. This can be used to connect to self signed
 ///   certificates securely, where the hash of the certificate is shared in advance
@@ -864,10 +863,8 @@ impl ClientConfigBuilder<states::WantsBindAddress> {
 impl ClientConfigBuilder<states::WantsRootStore> {
     /// Configures the client to use native (local) root certificates for server validation.
     ///
-    /// This method loads trusted root certificates from the system's certificate store,
-    /// ensuring that your client can trust certificates signed by well-known authorities.
-    ///
-    /// It configures safe default TLS configuration.
+    /// By default, the client trusts the platform's certificate store. If set, `SSL_CERT_FILE`
+    /// and `SSL_CERT_DIR` can replace those roots with certificates from the specified locations.
     pub fn with_native_certs(self) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
         use crate::tls::client::build_default_tls_config;
 
@@ -980,8 +977,8 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, endpoint_config, transport_config)
     }
 
-    /// Similar to [`with_native_certs`](Self::with_native_certs), but it allows specifying a custom
-    /// QUIC transport configuration.
+    /// Uses a custom QUIC transport configuration with the same trusted roots as
+    /// [`with_native_certs`](Self::with_native_certs), including `SSL_CERT_FILE` and `SSL_CERT_DIR` overrides.
     ///
     /// # Parameters
     ///
