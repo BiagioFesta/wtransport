@@ -326,8 +326,47 @@ impl Connection {
         self.driver.send_datagram(self.session_id, payload.as_ref())
     }
 
-    /// Closes the connection immediately.
-    pub fn close(&self, error_code: VarInt, reason: &[u8]) {
+    /// Requests a graceful WebTransport session close.
+    ///
+    /// Returns immediately. The first request across all clones wins.
+    /// Dropping the last handle does not cancel the request.
+    ///
+    /// The reason is truncated at a UTF-8 character boundary to fit the
+    /// [1024-byte limit][1].
+    /// Delivery is best effort. Sending the capsule and waiting for the peer
+    /// to close its CONNECT stream can take up to two seconds.
+    ///
+    /// On the peer, [`Self::accept_bi`], [`Self::accept_uni`] and
+    /// [`Self::receive_datagram`] report the code and reason through
+    /// [`ConnectionError::ApplicationClosed`]. On the initiating side,
+    /// these methods report [`ConnectionError::LocallyClosed`].
+    ///
+    /// [`Self::closed`] reports the underlying QUIC shutdown.
+    /// Use [`Self::abort`] for immediate shutdown.
+    ///
+    /// ```no_run
+    /// # async fn example(connection: wtransport::Connection) {
+    /// connection.close(3, "Unknown message parameter");
+    /// connection.closed().await;
+    /// # }
+    /// ```
+    ///
+    /// [1]: crate::proto::capsule::capsules::CloseWebTransportSession::MAX_REASON_LEN
+    pub fn close<S>(&self, error_code: u32, reason: S)
+    where
+        S: AsRef<str>,
+    {
+        self.driver.close_session(error_code, reason.as_ref());
+    }
+
+    /// Closes the QUIC connection immediately.
+    ///
+    /// Sends the error code and reason at the QUIC layer. The reason should
+    /// be UTF-8 and may be truncated to fit in a packet.
+    ///
+    /// This can interrupt a pending [`Self::close`]. Use [`Self::close`]
+    /// to send a WebTransport session code and reason to the peer.
+    pub fn abort(&self, error_code: VarInt, reason: &[u8]) {
         self.quic_connection.close(varint_w2q(error_code), reason);
     }
 

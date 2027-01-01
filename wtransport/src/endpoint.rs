@@ -1037,7 +1037,7 @@ impl SessionRequest {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
-    use crate::driver::streams::connect::ConnectStream;
+    use crate::driver::streams::connect;
     use crate::driver::streams::settings::RemoteSettingsStream;
     use crate::driver::streams::Stream;
     use crate::driver::DriverError;
@@ -1210,20 +1210,19 @@ mod tests {
 
             let stream = Stream::accept_bi(&server).await.unwrap().upgrade();
             let request = SessionRequestProto::new("https://localhost/").unwrap();
-            let mut connect = ConnectStream::empty();
-            connect.set_stream(stream.into_session(request));
+            let mut session = stream.into_session(request);
+            let mut capsule_read = std::pin::pin!(connect::read_capsules(&mut session));
 
-            // Poll the available prefix once, then drop the pending run future.
             tokio::select! {
                 biased;
-                error = connect.run() => panic!("unexpected close at byte {split}: {error:?}"),
+                error = &mut capsule_read => panic!("unexpected close at byte {split}: {error:?}"),
                 () = std::future::ready(()) => {}
             }
 
             send.write_all(&frame[split..]).await.unwrap();
             send.finish().unwrap();
 
-            let DriverError::ApplicationClosed(close) = connect.run().await else {
+            let DriverError::ApplicationClosed(close) = capsule_read.await else {
                 panic!("expected application close at split {split}");
             };
             assert_eq!(close.code(), VarInt::from_u32(42));
@@ -1554,15 +1553,202 @@ mod tests {
         drop(connecting);
     }
 
+    #[tokio::test]
+    async fn abort_preserves_quic_code_and_binary_reason() {
+        let (server, client) = utils::session_pair().await;
+
+        server.abort(VarInt::MAX, b"\xff");
+        let error = io_timeout(utils::IO_TIMEOUT, client.closed())
+            .await
+            .unwrap();
+
+        let ConnectionError::ApplicationClosed(close) = error else {
+            panic!("expected a QUIC application close, got {error:?}");
+        };
+        assert_eq!(close.code(), VarInt::MAX);
+        assert_eq!(close.reason(), b"\xff");
+    }
+
+    #[tokio::test]
+    async fn close_sends_code_and_reason_in_capsule() {
+        let (server, client) = utils::session_pair().await;
+
+        server.close(42, "bye");
+
+        utils::assert_session_close(&client, 42, "bye").await;
+    }
+
+    #[tokio::test]
+    async fn immediate_close_survives_dropping_the_last_handle() {
+        let (server, client) = utils::session_pair().await;
+
+        client.close(3, "violation");
+        drop(client);
+
+        utils::assert_session_close(&server, 3, "violation").await;
+    }
+
+    #[tokio::test]
+    async fn first_close_wins_across_clones() {
+        let (server, client) = utils::session_pair().await;
+
+        client.clone().close(1, "first");
+        client.close(2, "second");
+
+        utils::assert_session_close(&server, 1, "first").await;
+    }
+
+    #[tokio::test]
+    async fn close_truncates_the_peer_reason_at_a_character_boundary() {
+        let (server, client) = utils::session_pair().await;
+        let prefix = "a".repeat(1023);
+
+        server.close(u32::MAX, format!("{prefix}é"));
+
+        utils::assert_session_close(&client, u32::MAX, &prefix).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_reports_local_closure_to_the_initiator() {
+        let (_server, client) = utils::session_pair().await;
+
+        client.close(7, "bye");
+
+        io_timeout(utils::IO_TIMEOUT, async {
+            let (bi, uni, datagram) = tokio::join!(
+                client.accept_bi(),
+                client.accept_uni(),
+                client.receive_datagram()
+            );
+
+            assert!(matches!(bi, Err(ConnectionError::LocallyClosed)), "{bi:?}");
+            assert!(matches!(uni, Err(ConnectionError::LocallyClosed)));
+            assert!(matches!(datagram, Err(ConnectionError::LocallyClosed)));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_peer_fin() {
+        let mut session = utils::read_close_capsule().await;
+        tokio::time::pause();
+        assert!(io_timeout(Duration::from_secs(1), session.client.closed())
+            .await
+            .is_err());
+        tokio::time::resume();
+
+        session.send.finish().unwrap();
+
+        session.assert_no_error_close_before_timeout().await;
+    }
+
+    #[tokio::test]
+    async fn close_accepts_peer_reset() {
+        let mut session = utils::read_close_capsule().await;
+
+        session.send.reset(0u32.into()).unwrap();
+
+        session.assert_no_error_close_before_timeout().await;
+    }
+
+    #[tokio::test]
+    async fn close_times_out_on_silent_peer() {
+        let session = utils::read_close_capsule().await;
+        tokio::time::pause();
+
+        assert!(io_timeout(Duration::from_secs(1), session.client.closed())
+            .await
+            .is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let result = io_timeout(Duration::from_millis(10), session.client.closed()).await;
+        assert!(matches!(result, Ok(quinn::ConnectionError::LocallyClosed)));
+    }
+
     mod utils {
         use super::*;
 
         pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+        pub(super) struct ClosingSession {
+            pub(super) client: quinn::Connection,
+            peer: quinn::Connection,
+            pub(super) send: quinn::SendStream,
+        }
+
+        impl ClosingSession {
+            pub(super) async fn assert_no_error_close_before_timeout(&self) {
+                let error = io_timeout(Duration::from_secs(1), self.peer.closed())
+                    .await
+                    .unwrap();
+                let quinn::ConnectionError::ApplicationClosed(close) = error else {
+                    panic!("expected an H3_NO_ERROR close, got {error:?}");
+                };
+
+                assert_eq!(close.error_code, varint_w2q(ErrorCode::NoError.to_code()));
+            }
+        }
+
+        pub(super) async fn read_close_capsule() -> ClosingSession {
+            io_timeout(IO_TIMEOUT, async {
+                let (peer, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+                let driver = Arc::new(Driver::init(client.clone()));
+                let request = SessionRequestProto::new("https://localhost/").unwrap();
+                let stream = driver.open_session(request).await.unwrap();
+                driver.register_session(stream).await.unwrap();
+
+                driver.close_session(3, "");
+                let (send, mut recv) = peer.accept_bi().await.unwrap();
+                let frame = recv.read_to_end(64).await.unwrap();
+                assert_eq!(frame, [0, 7, 0x68, 0x43, 4, 0, 0, 0, 3]);
+
+                ClosingSession { client, peer, send }
+            })
+            .await
+            .unwrap()
+        }
+
+        pub(super) async fn session_pair() -> (Connection, Connection) {
+            let (server, client) = setup_endpoints(IO_TIMEOUT, 1);
+            let url = format!("https://{}", server.local_addr().unwrap());
+            let accept = async { server.accept().await.await.unwrap().accept().await.unwrap() };
+            let (server, client) = io_timeout(IO_TIMEOUT, async {
+                tokio::join!(accept, client.connect(url))
+            })
+            .await
+            .unwrap();
+
+            (server, client.unwrap())
+        }
+
+        pub(super) async fn assert_session_close(conn: &Connection, code: u32, reason: &str) {
+            let result = io_timeout(IO_TIMEOUT, conn.accept_bi()).await.unwrap();
+            let Err(ConnectionError::ApplicationClosed(close)) = result else {
+                panic!("expected a session close, got {result:?}");
+            };
+
+            assert_eq!(close.code(), VarInt::from_u32(code));
+            assert_eq!(close.reason(), reason.as_bytes());
+        }
+
         pub(super) fn setup_server_and_quic_client(
             timeout: Duration,
             max_pending_sessions: usize,
         ) -> (Endpoint<endpoint_side::Server>, SocketAddr, quinn::Endpoint) {
+            let (server, client) = setup_endpoints(timeout, max_pending_sessions);
+            let address = server.local_addr().unwrap();
+
+            (server, address, client.endpoint)
+        }
+
+        fn setup_endpoints(
+            timeout: Duration,
+            max_pending_sessions: usize,
+        ) -> (
+            Endpoint<endpoint_side::Server>,
+            Endpoint<endpoint_side::Client>,
+        ) {
             let identity = Identity::self_signed(["localhost"]).unwrap();
             let hash = identity.certificate_chain().as_slice()[0].hash();
             let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -1574,8 +1760,7 @@ mod tests {
                     .keep_alive_interval(Some(Duration::from_millis(100)))
                     .build(),
             )
-            .unwrap()
-            .endpoint;
+            .unwrap();
 
             let mut config = ServerConfig::builder()
                 .with_bind_address(loopback)
@@ -1586,9 +1771,8 @@ mod tests {
             config.set_max_pending_sessions(max_pending_sessions);
 
             let server = Endpoint::server(config).unwrap();
-            let address = server.local_addr().unwrap();
 
-            (server, address, client)
+            (server, client)
         }
     }
 }

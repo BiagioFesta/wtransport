@@ -580,6 +580,10 @@ pub mod session {
             let _ = self.stream.0.finish().await;
         }
 
+        pub async fn wait_for_peer_fin_or_reset(&mut self) {
+            let _ = tokio::io::copy(&mut self.stream.1, &mut tokio::io::sink()).await;
+        }
+
         pub fn reset(&mut self, error_code: VarInt) {
             let _ = self.stream.0.reset(error_code);
         }

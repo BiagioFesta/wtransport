@@ -4,9 +4,7 @@ use crate::driver::streams::biremote::StreamBiRemoteWT;
 use crate::driver::streams::session::StreamSession;
 use crate::driver::streams::uniremote::StreamUniRemoteWT;
 use crate::driver::streams::Stream;
-use crate::driver::utils::bichannel;
 use crate::driver::utils::shared_result;
-use crate::driver::utils::SendError;
 use crate::driver::utils::SharedResultGet;
 use crate::driver::utils::SharedResultSet;
 use crate::error::ApplicationClose;
@@ -14,6 +12,7 @@ use crate::error::SendDatagramError;
 use crate::stream::OpeningBiStream;
 use crate::stream::OpeningUniStream;
 use crate::SessionId;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -21,7 +20,7 @@ use tracing::debug_span;
 use tracing::instrument;
 use tracing::trace;
 use tracing::Instrument;
-use utils::BiChannelEndpoint;
+use wtransport_proto::capsule::capsules::CloseWebTransportSession;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::Frame;
 use wtransport_proto::session::SessionRequest;
@@ -31,14 +30,23 @@ use wtransport_proto::settings::Settings;
 pub enum DriverError {
     Proto(ErrorCode),
     ApplicationClosed(ApplicationClose),
+    LocallyClosed,
     NotConnected,
+}
+
+#[derive(Debug)]
+struct CloseRequest {
+    capsule: CloseWebTransportSession,
+    _driver_keepalive: Arc<Driver>,
 }
 
 #[derive(Debug)]
 pub struct Driver {
     quic_connection: quinn::Connection,
     ready_settings: Mutex<mpsc::Receiver<Settings>>,
-    ready_sessions: BiChannelEndpoint<StreamSession>,
+    ready_sessions: Mutex<mpsc::Receiver<StreamSession>>,
+    registered_sessions: mpsc::Sender<StreamSession>,
+    close_requests: mpsc::Sender<CloseRequest>,
     ready_uni_wt_streams: Mutex<mpsc::Receiver<StreamUniRemoteWT>>,
     ready_bi_wt_streams: Mutex<mpsc::Receiver<StreamBiRemoteWT>>,
     ready_datagrams: Mutex<mpsc::Receiver<Datagram>>,
@@ -48,7 +56,9 @@ pub struct Driver {
 impl Driver {
     pub fn init(quic_connection: quinn::Connection) -> Self {
         let ready_settings = mpsc::channel(1);
-        let ready_sessions = bichannel(1);
+        let ready_sessions = mpsc::channel(1);
+        let registered_sessions = mpsc::channel(1);
+        let close_requests = mpsc::channel(1);
         let ready_uni_wt_streams = mpsc::channel(4);
         let ready_bi_wt_streams = mpsc::channel(1);
         let ready_datagrams = mpsc::channel(1);
@@ -64,18 +74,29 @@ impl Driver {
                 ready_datagrams.0,
                 driver_result.0,
             )
-            .run()
+            .run(registered_sessions.1, close_requests.1)
             .instrument(debug_span!("Driver", quic_id = quic_connection.stable_id())),
         );
 
         Self {
             quic_connection,
             ready_settings: Mutex::new(ready_settings.1),
-            ready_sessions: ready_sessions.1,
+            ready_sessions: Mutex::new(ready_sessions.1),
+            registered_sessions: registered_sessions.0,
+            close_requests: close_requests.0,
             ready_uni_wt_streams: Mutex::new(ready_uni_wt_streams.1),
             ready_bi_wt_streams: Mutex::new(ready_bi_wt_streams.1),
             ready_datagrams: Mutex::new(ready_datagrams.1),
             driver_result: driver_result.1,
+        }
+    }
+
+    pub fn close_session(self: &Arc<Self>, error_code: u32, reason: &str) {
+        if let Ok(slot) = self.close_requests.try_reserve() {
+            slot.send(CloseRequest {
+                capsule: CloseWebTransportSession::new(error_code, reason),
+                _driver_keepalive: self.clone(),
+            });
         }
     }
 
@@ -89,7 +110,7 @@ impl Driver {
     }
 
     pub async fn accept_session(&self) -> Result<StreamSession, DriverError> {
-        match self.ready_sessions.recv().await {
+        match self.ready_sessions.lock().await.recv().await {
             Some(session) => Ok(session),
             None => Err(self.result().await),
         }
@@ -109,9 +130,9 @@ impl Driver {
     }
 
     pub async fn register_session(&self, stream_session: StreamSession) -> Result<(), DriverError> {
-        match self.ready_sessions.send(stream_session).await {
+        match self.registered_sessions.send(stream_session).await {
             Ok(()) => Ok(()),
-            Err(SendError) => Err(self.result().await),
+            Err(_) => Err(self.result().await),
         }
     }
 
@@ -244,8 +265,8 @@ mod worker {
     use crate::driver::streams::uniremote::StreamUniRemoteH3;
     use crate::driver::streams::ProtoReadError;
     use crate::driver::streams::ProtoWriteError;
-    use crate::driver::utils::TrySendError;
-    use streams::connect::ConnectStream;
+    use std::pin::pin;
+    use streams::connect;
     use tokio::task::JoinSet;
     use utils::varint_w2q;
     use wtransport_proto::frame::FrameKind;
@@ -257,7 +278,7 @@ mod worker {
     pub struct Worker {
         quic_connection: quinn::Connection,
         ready_settings: mpsc::Sender<Settings>,
-        ready_sessions: BiChannelEndpoint<StreamSession>,
+        ready_sessions: mpsc::Sender<StreamSession>,
         ready_uni_wt_streams: mpsc::Sender<StreamUniRemoteWT>,
         ready_bi_wt_streams: mpsc::Sender<StreamBiRemoteWT>,
         ready_datagrams: mpsc::Sender<Datagram>,
@@ -266,14 +287,13 @@ mod worker {
         remote_settings_stream: RemoteSettingsStream,
         remote_qpack_enc_stream: RemoteQPackEncStream,
         remote_qpack_dec_stream: RemoteQPackDecStream,
-        connect_stream: ConnectStream,
     }
 
     impl Worker {
         pub fn new(
             quic_connection: quinn::Connection,
             ready_settings: mpsc::Sender<Settings>,
-            ready_sessions: BiChannelEndpoint<StreamSession>,
+            ready_sessions: mpsc::Sender<StreamSession>,
             ready_uni_wt_streams: mpsc::Sender<StreamUniRemoteWT>,
             ready_bi_wt_streams: mpsc::Sender<StreamBiRemoteWT>,
             ready_datagrams: mpsc::Sender<Datagram>,
@@ -291,23 +311,25 @@ mod worker {
                 remote_settings_stream: RemoteSettingsStream::empty(),
                 remote_qpack_enc_stream: RemoteQPackEncStream::empty(),
                 remote_qpack_dec_stream: RemoteQPackDecStream::empty(),
-                connect_stream: ConnectStream::empty(),
             }
         }
 
-        pub async fn run(mut self) {
+        pub(super) async fn run(
+            mut self,
+            registration: mpsc::Receiver<StreamSession>,
+            close_requests: mpsc::Receiver<CloseRequest>,
+        ) {
             debug!("Started");
 
             let error = self
-                .run_impl()
+                .run_session(registration, close_requests)
                 .await
                 .expect_err("Worker must return an error");
 
             debug!("Ended with error: {:?}", error);
 
             match &error {
-                DriverError::ApplicationClosed(_) => {
-                    // Termination procedure
+                DriverError::ApplicationClosed(_) | DriverError::LocallyClosed => {
                     // TODO Reset send sides of all streams with SessionGone error
                     self.quic_connection
                         .close(varint_w2q(ErrorCode::NoError.to_code()), b"");
@@ -322,7 +344,30 @@ mod worker {
             self.driver_result.set(error);
         }
 
-        async fn run_impl(&mut self) -> Result<(), DriverError> {
+        async fn run_session(
+            &mut self,
+            mut registration: mpsc::Receiver<StreamSession>,
+            mut close_requests: mpsc::Receiver<CloseRequest>,
+        ) -> Result<(), DriverError> {
+            let mut incoming = pin!(self.handle_incoming());
+
+            let mut stream = tokio::select! {
+                result = &mut incoming => return result,
+                Some(stream) = registration.recv() => stream,
+            };
+
+            tokio::select! {
+                result = incoming => result,
+                error = connect::read_capsules(&mut stream) => Err(error),
+                Some(request) = close_requests.recv() => {
+                    close_requests.close();
+                    connect::close(stream, request.capsule).await;
+                    Err(DriverError::LocallyClosed)
+                }
+            }
+        }
+
+        async fn handle_incoming(&mut self) -> Result<(), DriverError> {
             let mut remote_settings_watcher = self.remote_settings_stream.subscribe();
             let mut ready_uni_h3_streams = mpsc::channel(4);
             let mut ready_bi_h3_streams = mpsc::channel(1);
@@ -376,28 +421,15 @@ mod worker {
                         self.handle_bi_h3_stream(bi_h3_stream, first_frame)?;
                     }
 
-
                     settings = remote_settings_watcher.accept_settings() => {
                         let settings = settings.expect("Channel cannot be dropped");
                         self.handle_remote_settings(settings)?;
                     }
 
-                    stream_session = self.ready_sessions.recv() => {
-                        match stream_session {
-                            Some(stream_session) => {
-                                if self.connect_stream.is_empty() {
-                                    self.connect_stream.set_stream(stream_session);
-                                }
-                            }
-                            None => return Err(DriverError::NotConnected),
-                        };
-                    }
-
                     error = Self::run_control_streams(&mut self.local_settings_stream,
                                                       &mut self.remote_settings_stream,
                                                       &mut self.remote_qpack_enc_stream,
-                                                      &mut self.remote_qpack_dec_stream,
-                                                      &mut self.connect_stream) => {
+                                                      &mut self.remote_qpack_dec_stream) => {
                         return Err(error);
                     }
 
@@ -625,13 +657,15 @@ mod worker {
 
                     match self.ready_sessions.try_send(stream_session) {
                         Ok(()) => {}
-                        Err(TrySendError::Full(mut stream)) => {
+                        Err(mpsc::error::TrySendError::Full(mut stream)) => {
                             debug!("Discarding session request: sessions queue is full");
                             stream
                                 .stop(ErrorCode::RequestRejected.to_code())
                                 .expect("Stream not already stopped");
                         }
-                        Err(TrySendError::Closed(_)) => return Err(DriverError::NotConnected),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Err(DriverError::NotConnected)
+                        }
                     }
                 }
                 FrameKind::Settings => {
@@ -649,10 +683,8 @@ mod worker {
             remote_settings: &mut RemoteSettingsStream,
             remote_qpack_enc: &mut RemoteQPackEncStream,
             remote_qpack_dec: &mut RemoteQPackDecStream,
-            connect_stream: &mut ConnectStream,
         ) -> DriverError {
             tokio::select! {
-                error = connect_stream.run() => error,
                 error = local_settings.run() => error,
                 error = remote_settings.run() => error,
                 error = remote_qpack_enc.run() => error,
