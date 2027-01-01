@@ -65,7 +65,7 @@
 //!     }
 //! }
 //! ```
-//! See [repository server example](https://github.com/BiagioFesta/wtransport/blob/master/wtransport/examples/server.rs)
+//! See [repository server example](https://github.com/BiagioFesta/wtransport/blob/main/wtransport/examples/server.rs)
 //! for the complete code.
 //!
 //! ## Client
@@ -83,7 +83,7 @@
 //!   # Ok(())
 //! }
 //! ```
-//! See [repository client example](https://github.com/BiagioFesta/wtransport/blob/master/wtransport/examples/client.rs)
+//! See [repository client example](https://github.com/BiagioFesta/wtransport/blob/main/wtransport/examples/client.rs)
 //! for the complete code.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, clippy::doc_markdown)]

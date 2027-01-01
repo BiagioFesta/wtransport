@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/BiagioFesta/wtransport/master/imgs/logo.svg" alt="WTransport Logo" />
+  <img src="https://raw.githubusercontent.com/BiagioFesta/wtransport/main/imgs/logo.svg" alt="WTransport Logo" />
 </p>
 
 [![Documentation](https://docs.rs/wtransport/badge.svg)](https://docs.rs/wtransport/)
@@ -130,7 +130,7 @@ This example initiates an *echo* WebTransport server that can receive messages. 
 Open [a supported web browser](https://caniuse.com/mdn-api_webtransport) and navigate to the page http://127.0.0.1:8080.
 
 ## Examples
-* [Local Examples](https://github.com/BiagioFesta/wtransport/tree/master/wtransport/examples)
+* [Local Examples](https://github.com/BiagioFesta/wtransport/tree/main/wtransport/examples)
 
 ## Other Languages
 
