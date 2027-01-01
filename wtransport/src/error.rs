@@ -25,7 +25,11 @@ pub enum ConnectionError {
     #[error("connection locally aborted: {0}")]
     LocalH3Error(H3Error),
 
-    /// The connection timed out.
+    /// Indicates a connection timed out.
+    ///
+    /// The connection timed out, or a server session exceeded its establishment deadline.
+    /// A server timeout refuses before the QUIC handshake or closes the QUIC connection during
+    /// setup.
     #[error("connection timed out")]
     TimedOut,
 

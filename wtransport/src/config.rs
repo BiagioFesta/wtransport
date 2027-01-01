@@ -138,12 +138,25 @@ pub enum Ipv6DualStackConfig {
 /// Invalid idle timeout.
 pub struct InvalidIdleTimeout;
 
-/// Server configuration.
+/// Configures the WebTransport server.
 ///
-/// You can create an instance of `ServerConfig` using its builder pattern by calling
-/// the [`builder()`](Self::builder) method.
-/// Once you have an instance, you can further customize it by chaining method calls
-/// to set various configuration options.
+/// Use [`builder()`](Self::builder) to construct a server configuration.
+///
+/// ## Pending Session Limits
+///
+/// Servers bound pending session attempts by default, even with keepalive enabled. Excess
+/// connections are refused immediately. Expired attempts time out, while established sessions
+/// are unaffected. Quinn separately bounds incoming attempts waiting for
+/// [`Endpoint::accept`](crate::Endpoint::accept). No deadline applies to packet arrival. Once a
+/// [`SessionRequest`](crate::endpoint::SessionRequest) is delivered, the application owns the
+/// accept or reject decision. Configure
+/// [`set_session_establishment_timeout`](Self::set_session_establishment_timeout) and
+/// [`set_max_pending_sessions`](Self::set_max_pending_sessions) after
+/// [`build()`](ServerConfigBuilder::build) and before [`Endpoint::server`](crate::Endpoint::server).
+/// Their defaults are
+/// [`DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT`](Self::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT) and
+/// [`DEFAULT_MAX_PENDING_SESSIONS`](Self::DEFAULT_MAX_PENDING_SESSIONS).
+/// [`Endpoint::reload_config`](crate::Endpoint::reload_config) preserves both.
 ///
 /// ## Configuration Builder States
 ///
@@ -241,14 +254,87 @@ pub struct ServerConfig {
     pub(crate) bind_address_config: BindAddressConfig,
     pub(crate) endpoint_config: quinn::EndpointConfig,
     pub(crate) quic_config: quinn::ServerConfig,
+    pub(crate) session_establishment_timeout: Duration,
+    pub(crate) max_pending_sessions: usize,
 }
 
 impl ServerConfig {
+    /// Specifies the default session establishment timeout.
+    ///
+    /// This is the default value of [`Self::session_establishment_timeout`].
+    pub const DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Specifies the default pending session limit.
+    ///
+    /// This is the default value of [`Self::max_pending_sessions`].
+    pub const DEFAULT_MAX_PENDING_SESSIONS: usize = 1024;
+
     /// Creates a builder to build up the server configuration.
     ///
     /// For more information, see the [`ServerConfigBuilder`] documentation.
     pub fn builder() -> ServerConfigBuilder<states::WantsBindAddress> {
         ServerConfigBuilder::default()
+    }
+
+    /// Returns the session establishment timeout.
+    ///
+    /// The deadline starts at [`Endpoint::accept`](crate::Endpoint::accept) admission and ends
+    /// when a [`SessionRequest`](crate::endpoint::SessionRequest) is returned. Zero times out
+    /// immediately. Endpoint admissions expire automatically even while unpolled. A timeout
+    /// refuses before the QUIC handshake or closes the QUIC connection during setup. Endpoints
+    /// fix this value at construction. Reload preserves it. Defaults to
+    /// [`Self::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT`].
+    ///
+    /// See [`Self::max_pending_sessions`] for an example.
+    pub fn session_establishment_timeout(&self) -> Duration {
+        self.session_establishment_timeout
+    }
+
+    /// Sets the session establishment timeout.
+    ///
+    /// See [`Self::session_establishment_timeout`]. Endpoint construction rejects unrepresentable
+    /// timeouts.
+    pub fn set_session_establishment_timeout(&mut self, timeout: Duration) {
+        self.session_establishment_timeout = timeout;
+    }
+
+    /// Returns the pending session limit.
+    ///
+    /// Counts connections admitted by [`Endpoint::accept`](crate::Endpoint::accept) until a
+    /// [`SessionRequest`](crate::endpoint::SessionRequest) is returned or the attempt ends.
+    /// Excess connections are refused immediately. Quinn separately bounds incoming attempts
+    /// waiting for acceptance. Unpolled [`IncomingSession`](crate::endpoint::IncomingSession)
+    /// handles and futures retain a slot until completion, expiry, or drop. Zero is rejected at
+    /// endpoint construction. Endpoints fix this value at construction. Reload preserves it.
+    /// Defaults to [`Self::DEFAULT_MAX_PENDING_SESSIONS`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn configure(identity: wtransport::Identity) {
+    /// use std::time::Duration;
+    /// use wtransport::ServerConfig;
+    ///
+    /// let mut config = ServerConfig::builder()
+    ///     .with_bind_default(4433)
+    ///     .with_identity(identity)
+    ///     .build();
+    ///
+    /// config.set_session_establishment_timeout(Duration::from_secs(5));
+    /// config.set_max_pending_sessions(64);
+    /// # }
+    /// # let _ = configure;
+    /// ```
+    pub fn max_pending_sessions(&self) -> usize {
+        self.max_pending_sessions
+    }
+
+    /// Sets the pending session limit.
+    ///
+    /// See [`Self::max_pending_sessions`]. Endpoint construction rejects zero and limits above
+    /// the supported maximum.
+    pub fn set_max_pending_sessions(&mut self, max_pending_sessions: usize) {
+        self.max_pending_sessions = max_pending_sessions;
     }
 
     /// Returns a reference to the inner QUIC endpoint configuration.
@@ -527,6 +613,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: quinn::EndpointConfig::default(),
             quic_config,
+            session_establishment_timeout: ServerConfig::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT,
+            max_pending_sessions: ServerConfig::DEFAULT_MAX_PENDING_SESSIONS,
         }
     }
 
@@ -568,6 +656,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: self.0.endpoint_config,
             quic_config,
+            session_establishment_timeout: ServerConfig::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT,
+            max_pending_sessions: ServerConfig::DEFAULT_MAX_PENDING_SESSIONS,
         }
     }
 
