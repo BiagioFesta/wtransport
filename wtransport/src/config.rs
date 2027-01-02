@@ -500,6 +500,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// use wtransport::ServerConfig;
     ///
     /// // Create a custom rustls::ServerConfig with specific TLS settings
+    /// # #[allow(deprecated)]
     /// let custom_tls_config = rustls::ServerConfig::builder();
     /// // Customize TLS settings here...
     /// # let custom_tls_config = custom_tls_config
