@@ -774,22 +774,11 @@ pub mod client {
         }
     }
 
-    /// A custom [`ServerCertVerifier`] implementation.
+    /// Verifies server certificates by SHA-256 hash.
     ///
-    /// Configures the client to skip *some* server certificates validation.
-    ///
-    /// This verifier is configured to accept server certificates
-    /// whose digests match the specified *SHA-256* hashes and fulfill
-    /// some additional constraints (*see notes below*).
-    ///
-    /// This is useful for scenarios where clients need to accept known
-    /// self-signed certificates or certificates from non-standard authorities.
-    ///
-    /// # Notes
-    ///
-    /// - The current time MUST be within the validity period of the certificate.
-    /// - The total length of the validity period MUST NOT exceed *two* weeks.
-    /// - Only certificates for which the public key algorithm is *ECDSA* with the *secp256r1* are accepted.
+    /// The certificate must match a configured hash and be valid at the
+    /// time of verification. Its validity period must not exceed 14 days.
+    /// The public key must use ECDSA with P-256 (secp256r1) or P-384 (secp384r1).
     #[derive(Debug)]
     pub struct ServerHashVerification {
         hashes: std::collections::BTreeSet<Sha256Digest>,
@@ -841,6 +830,7 @@ pub mod client {
             use time::OffsetDateTime;
             use x509_parser::oid_registry::OID_EC_P256;
             use x509_parser::oid_registry::OID_KEY_TYPE_EC_PUBLIC_KEY;
+            use x509_parser::oid_registry::OID_NIST_EC_P384;
             use x509_parser::time::ASN1Time;
 
             let now = ASN1Time::new(
@@ -874,9 +864,10 @@ pub mod client {
                 return Err(rustls::CertificateError::UnknownIssuer.into());
             }
 
-            if !matches!(x509.public_key().algorithm.parameters.as_ref().map(|any| any.as_oid()),
-                         Some(Ok(oid)) if oid == OID_EC_P256)
-            {
+            if !matches!(
+                x509.public_key().algorithm.parameters.as_ref().map(|any| any.as_oid()),
+                Some(Ok(oid)) if oid == OID_EC_P256 || oid == OID_NIST_EC_P384
+            ) {
                 return Err(rustls::CertificateError::UnknownIssuer.into());
             }
 
@@ -913,6 +904,69 @@ pub mod client {
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
             self.supported_algorithms.supported_schemes()
+        }
+    }
+
+    #[cfg(all(test, feature = "self-signed"))]
+    mod tests {
+        use super::*;
+        use rcgen::PKCS_ECDSA_P256_SHA256;
+        use rcgen::PKCS_ECDSA_P384_SHA384;
+        use rustls_pki_types::ServerName;
+        use rustls_pki_types::UnixTime;
+        use time::Duration;
+
+        #[test]
+        fn accepts_p256_and_p384() {
+            let name = ServerName::try_from("localhost").unwrap();
+
+            for algorithm in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
+                let cert = utils::build_certificate(algorithm, Duration::days(14));
+                let verifier = ServerHashVerification::new([cert.hash()]);
+
+                verifier
+                    .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
+                    .unwrap();
+            }
+        }
+
+        #[test]
+        fn rejects_wrong_hash() {
+            let cert = utils::build_certificate(&PKCS_ECDSA_P384_SHA384, Duration::days(14));
+            let verifier = ServerHashVerification::new([Sha256Digest::new([0; 32])]);
+            let name = ServerName::try_from("localhost").unwrap();
+
+            assert!(verifier
+                .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
+                .is_err());
+        }
+
+        #[test]
+        fn rejects_validity_over_two_weeks() {
+            let validity = Duration::days(14) + Duration::seconds(1);
+            let cert = utils::build_certificate(&PKCS_ECDSA_P384_SHA384, validity);
+            let verifier = ServerHashVerification::new([cert.hash()]);
+            let name = ServerName::try_from("localhost").unwrap();
+
+            assert!(verifier
+                .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
+                .is_err());
+        }
+
+        mod utils {
+            use super::*;
+
+            pub(super) fn build_certificate(
+                algorithm: &'static rcgen::SignatureAlgorithm,
+                validity: Duration,
+            ) -> Certificate {
+                let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+                let mut params = rcgen::CertificateParams::default();
+                params.not_before = time::OffsetDateTime::now_utc() - Duration::minutes(1);
+                params.not_after = params.not_before + validity;
+
+                Certificate(params.self_signed(&key).unwrap().der().clone())
+            }
         }
     }
 }

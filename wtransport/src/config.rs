@@ -1010,23 +1010,15 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, endpoint_config, transport_config)
     }
 
-    /// Configures the client to skip *some* server certificates validation.
+    /// Pins server certificates by SHA-256 hash.
     ///
-    /// This method configures the client to accept server certificates
-    /// whose digests match the specified *SHA-256* hashes and fulfill
-    /// some additional constraints (*see notes below*).
+    /// Uses [`ServerHashVerification`](crate::tls::client::ServerHashVerification)
+    /// instead of checking the certificate chain against trusted roots.
+    /// This supports self-signed certificates, similar to the browser's
+    /// [`serverCertificateHashes`](https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes).
     ///
-    /// This is useful for scenarios where clients need to accept known
-    /// self-signed certificates or certificates from non-standard authorities.
-    ///
-    /// This method configuration is similar to the
-    /// [browser W3C WebTransport API](https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes).
-    ///
-    /// # Notes
-    ///
-    /// - The current time MUST be within the validity period of the certificate.
-    /// - The total length of the validity period MUST NOT exceed *two* weeks.
-    /// - Only certificates for which the public key algorithm is *ECDSA* with the *secp256r1* are accepted.
+    /// The certificate must be valid now. Its validity period cannot exceed 14 days.
+    /// Its ECDSA key must use P-256 or P-384.
     pub fn with_server_certificate_hashes<I>(
         self,
         hashes: I,
