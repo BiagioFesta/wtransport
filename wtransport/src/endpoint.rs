@@ -797,6 +797,26 @@ impl IncomingSessionFuture {
         }))
     }
 
+    /// Creates a future from an established [`quinn::Connection`].
+    ///
+    /// This is useful when the server needs the negotiated ALPN to tell WebTransport from
+    /// other protocols on the same port. [`quinn::Connecting::handshake_data`] can return
+    /// before the ALPN is chosen, as it does after a TLS `HelloRetryRequest`, while
+    /// [`quinn::Connection::handshake_data`] always has it.
+    ///
+    /// The connection must have negotiated [`WEBTRANSPORT_ALPN`](crate::tls::WEBTRANSPORT_ALPN),
+    /// and none of its streams or datagrams may have been used.
+    ///
+    /// The returned future resolves to a [`SessionRequest`] once the WebTransport session
+    /// has been accepted.
+    ///
+    /// This standalone path bypasses endpoint limits and automatic expiry.
+    #[cfg(feature = "quinn")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
+    pub fn with_quic_connection(quic_connection: quinn::Connection) -> Self {
+        Self(Box::pin(Self::accept(quic_connection)))
+    }
+
     fn new(quic_incoming: quinn::Incoming) -> Self {
         Self(Box::pin(async move {
             let quic_connection = quic_incoming.await?;
@@ -1551,6 +1571,88 @@ mod tests {
 
         tokio::time::resume();
         drop(connecting);
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn established_connection_after_hello_retry_is_accepted() {
+        use crate::config::DnsLookupFuture;
+        use crate::config::DnsResolver;
+        use crate::tls::WEBTRANSPORT_ALPN;
+        use quinn::crypto::rustls::HandshakeData;
+        use quinn::crypto::rustls::QuicServerConfig;
+
+        #[derive(Debug)]
+        struct LoopbackResolver(SocketAddr);
+
+        impl DnsResolver for LoopbackResolver {
+            fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+                Box::pin(std::future::ready(Ok(Some(self.0))))
+            }
+        }
+
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let cert = identity.certificate_chain().as_slice()[0].clone();
+        let key = identity.private_key().secret_der().to_vec();
+
+        // The client's first key share is for another group, which forces a HelloRetryRequest.
+        let mut provider = crate::tls::default_crypto_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::secp256r1);
+
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.der().to_vec())],
+                key.try_into().unwrap(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let tls = QuicServerConfig::try_from(tls).unwrap();
+        let config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+        let server = quinn::Endpoint::server(config, loopback).unwrap();
+        let address = server.local_addr().unwrap();
+        // With a server name in the ClientHello, quinn reports handshake data right away.
+        let url = format!("https://localhost:{}", address.port());
+
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback)
+                .with_server_certificate_hashes([cert.hash()])
+                .dns_resolver(LoopbackResolver(address))
+                .build(),
+        )
+        .unwrap();
+
+        let alpn =
+            |data: Box<dyn std::any::Any>| data.downcast::<HandshakeData>().unwrap().protocol;
+
+        let accept = async {
+            let mut connecting = server.accept().await.unwrap().accept().unwrap();
+            assert_eq!(alpn(connecting.handshake_data().await.unwrap()), None);
+
+            let connection = connecting.await.unwrap();
+            assert_eq!(
+                alpn(connection.handshake_data().unwrap()),
+                Some(WEBTRANSPORT_ALPN.to_vec())
+            );
+
+            let request = IncomingSessionFuture::with_quic_connection(connection);
+            request.await.unwrap().accept().await.unwrap()
+        };
+
+        let (_server, client) = io_timeout(utils::IO_TIMEOUT, async {
+            tokio::join!(accept, client.connect(url))
+        })
+        .await
+        .unwrap();
+
+        client.unwrap();
     }
 
     #[tokio::test]
