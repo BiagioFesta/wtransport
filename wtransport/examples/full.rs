@@ -161,7 +161,7 @@ mod http {
     use tokio::net::TcpListener;
 
     pub struct HttpServer {
-        serve: Serve<Router, Router>,
+        serve: Serve<TcpListener, Router, Router>,
         local_port: u16,
     }
 

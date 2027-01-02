@@ -29,30 +29,29 @@ name = "gencert"
 required-features = ["self-signed"]
 
 [dependencies]
-bytes = "1.4.0"
-pem = "3.0.4"
-quinn = { version = "0.11.6", default-features = false, features = ["runtime-tokio"] }
-rcgen = { version = "0.14.5", default-features = false, optional = true }
-rustls = { version = "0.23.48", default-features = false }
-rustls-native-certs = "0.8.0"
-rustls-pki-types = "1.13.2"
-sha2 = "0.11.0"
-socket2 = "0.6.3"
-thiserror = "2.0.3"
-time = "0.3.21"
-tokio = { version = "1.28.1", default-features = false, features = ["macros", "fs", "io-util", "time"] }
-tracing = "0.1.37"
-url = "2.4.0"
+bytes = "1.12.2"
+pem = "4.0.1"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
+rcgen = { version = "0.14.12", default-features = false, optional = true }
+rustls = { version = "0.23.49", default-features = false }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = "1.16.0"
+sha2 = "0.11.3"
+socket2 = "0.6.7"
+thiserror = "2.0.31"
+time = "0.3.55"
+tokio = { version = "1.55.1", default-features = false, features = ["macros", "fs", "io-util", "time"] }
+tracing = "0.1.45"
+url = "2.5.9"
 wtransport-proto = { version = "0.8.0", path = "../wtransport-proto", features = ["async"] }
 x509-parser = "0.18.1"
 
 [dev-dependencies]
-anyhow = "1.0.71"
-axum = "0.7.1"
-hyper = "1.0.1"
-rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
-tokio = { version = "1.28.1", default-features = false, features = ["rt-multi-thread", "test-util"] }
-tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
+anyhow = "1.0.106"
+axum = "0.8.9"
+rustls = { version = "0.23.49", default-features = false, features = ["tls12"] }
+tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [features]
 default = ["self-signed", "ring"]

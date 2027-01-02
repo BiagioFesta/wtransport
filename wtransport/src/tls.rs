@@ -1278,6 +1278,27 @@ pub use rustls;
 mod tests {
     use super::*;
 
+    #[cfg(feature = "self-signed")]
+    #[test]
+    fn pem_round_trip() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+
+        let certificate = &identity.certificate_chain().as_slice()[0];
+        let pem = certificate.to_pem();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(pem.ends_with("-----END CERTIFICATE-----\r\n"));
+
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        assert_eq!(der.as_ref(), certificate.der());
+
+        let key_pem = identity.private_key().to_secret_pem();
+        assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(key_pem.ends_with("-----END PRIVATE KEY-----\r\n"));
+
+        let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        assert_eq!(key_der.secret_der(), identity.private_key().secret_der());
+    }
+
     #[test]
     fn invalid_certificate() {
         assert!(matches!(
