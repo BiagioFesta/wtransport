@@ -48,7 +48,7 @@ x509-parser = "0.18.1"
 
 [dev-dependencies]
 anyhow = "1.0.71"
-axum = "0.7.1"
+axum = "0.8.9"
 hyper = "1.0.1"
 rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
 test-case = "3.4.1"
