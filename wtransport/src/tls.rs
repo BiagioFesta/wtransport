@@ -1,3 +1,4 @@
+use aws_lc_rs::digest;
 use error::InvalidCertificate;
 use error::InvalidDigest;
 use error::PemLoadError;
@@ -8,8 +9,6 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::PrivateKeyDer;
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use sha2::Digest;
-use sha2::Sha256;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::path::Path;
@@ -110,8 +109,7 @@ impl Certificate {
     ///
     /// [`WebTransportOptions.serverCertificateHashes`]: https://www.w3.org/TR/webtransport/#dom-webtransportoptions-servercertificatehashes
     pub fn hash(&self) -> Sha256Digest {
-        // TODO(biagio): you might consider use crypto provider from new rustls version
-        Sha256Digest(Sha256::digest(self.der()).into())
+        Sha256Digest::compute(self.der())
     }
 }
 
@@ -423,6 +421,11 @@ pub enum Sha256DigestFmt {
 pub struct Sha256Digest([u8; 32]);
 
 impl Sha256Digest {
+    fn compute(bytes: &[u8]) -> Self {
+        let hash = digest::digest(&digest::SHA256, bytes);
+        Self(hash.as_ref().try_into().expect("SHA-256 produces 32 bytes"))
+    }
+
     /// Creates a new instance from a given array of 32 bytes.
     ///
     /// # Examples
@@ -605,22 +608,6 @@ pub fn build_native_cert_store() -> RootCertStore {
     root_store
 }
 
-pub(crate) fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
-    #[cfg(feature = "ring")]
-    {
-        #[allow(
-            deprecated,
-            reason = "The ring feature explicitly selects this provider"
-        )]
-        rustls::crypto::ring::default_provider()
-    }
-
-    #[cfg(not(feature = "ring"))]
-    {
-        rustls::crypto::aws_lc_rs::default_provider()
-    }
-}
-
 /// TLS configurations and utilities server-side.
 pub mod server {
     use super::*;
@@ -638,7 +625,7 @@ pub mod server {
     ///
     /// - `identity`: A reference to the identity containing the certificate chain and private key.
     pub fn build_default_tls_config(identity: Identity) -> TlsServerConfig {
-        let provider = Arc::new(default_crypto_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         let certificates = identity
             .certificate_chain
@@ -697,7 +684,7 @@ pub mod client {
         root_store: Arc<RootCertStore>,
         custom_verifier: Option<Arc<dyn ServerCertVerifier>>,
     ) -> TlsClientConfig {
-        let provider = Arc::new(default_crypto_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         let mut config = TlsClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -734,7 +721,8 @@ pub mod client {
         /// Creates a new instance of `NoServerVerification`.
         pub fn new() -> NoServerVerification {
             NoServerVerification {
-                supported_algorithms: default_crypto_provider().signature_verification_algorithms,
+                supported_algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms,
             }
         }
     }
@@ -802,7 +790,8 @@ pub mod client {
 
             Self {
                 hashes: BTreeSet::from_iter(hashes),
-                supported_algorithms: default_crypto_provider().signature_verification_algorithms,
+                supported_algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms,
             }
         }
 
@@ -871,12 +860,7 @@ pub mod client {
                 return Err(rustls::CertificateError::UnknownIssuer.into());
             }
 
-            // TODO: Duplicates logic in `Certificate::from_der`, to avoid allocating
-            X509Certificate::from_der(end_entity.as_ref())
-                .map_err(|_| rustls::CertificateError::BadEncoding)?;
-            // TODO: Duplicates logic in `Certificate::hash`, to avoid allocating
-            let end_entity_hash = Sha256Digest(Sha256::digest(end_entity.as_ref()).into());
-
+            let end_entity_hash = Sha256Digest::compute(end_entity.as_ref());
             if self.hashes.contains(&end_entity_hash) {
                 Ok(ServerCertVerified::assertion())
             } else {
