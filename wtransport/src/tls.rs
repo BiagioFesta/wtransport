@@ -906,69 +906,6 @@ pub mod client {
             self.supported_algorithms.supported_schemes()
         }
     }
-
-    #[cfg(all(test, feature = "self-signed"))]
-    mod tests {
-        use super::*;
-        use rcgen::PKCS_ECDSA_P256_SHA256;
-        use rcgen::PKCS_ECDSA_P384_SHA384;
-        use rustls_pki_types::ServerName;
-        use rustls_pki_types::UnixTime;
-        use time::Duration;
-
-        #[test]
-        fn accepts_p256_and_p384() {
-            let name = ServerName::try_from("localhost").unwrap();
-
-            for algorithm in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
-                let cert = utils::build_certificate(algorithm, Duration::days(14));
-                let verifier = ServerHashVerification::new([cert.hash()]);
-
-                verifier
-                    .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
-                    .unwrap();
-            }
-        }
-
-        #[test]
-        fn rejects_wrong_hash() {
-            let cert = utils::build_certificate(&PKCS_ECDSA_P384_SHA384, Duration::days(14));
-            let verifier = ServerHashVerification::new([Sha256Digest::new([0; 32])]);
-            let name = ServerName::try_from("localhost").unwrap();
-
-            assert!(verifier
-                .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
-                .is_err());
-        }
-
-        #[test]
-        fn rejects_validity_over_two_weeks() {
-            let validity = Duration::days(14) + Duration::seconds(1);
-            let cert = utils::build_certificate(&PKCS_ECDSA_P384_SHA384, validity);
-            let verifier = ServerHashVerification::new([cert.hash()]);
-            let name = ServerName::try_from("localhost").unwrap();
-
-            assert!(verifier
-                .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
-                .is_err());
-        }
-
-        mod utils {
-            use super::*;
-
-            pub(super) fn build_certificate(
-                algorithm: &'static rcgen::SignatureAlgorithm,
-                validity: Duration,
-            ) -> Certificate {
-                let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
-                let mut params = rcgen::CertificateParams::default();
-                params.not_before = time::OffsetDateTime::now_utc() - Duration::minutes(1);
-                params.not_after = params.not_before + validity;
-
-                Certificate(params.self_signed(&key).unwrap().der().clone())
-            }
-        }
-    }
 }
 
 /// TLS errors definitions module.
@@ -1054,7 +991,20 @@ pub mod self_signed {
     use rcgen::DnType;
     use rcgen::KeyPair;
     use rcgen::PKCS_ECDSA_P256_SHA256;
+    use rcgen::PKCS_ECDSA_P384_SHA384;
     use time::OffsetDateTime;
+
+    /// Selects the certificate's signature algorithm.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[non_exhaustive]
+    pub enum SignatureAlgorithm {
+        /// Uses ECDSA P-256 (secp256r1) with SHA-256.
+        #[default]
+        EcdsaP256,
+
+        /// Uses ECDSA P-384 (secp384r1) with SHA-384.
+        EcdsaP384,
+    }
 
     /// The builder for creating self-signed [`Identity`].
     ///
@@ -1193,6 +1143,7 @@ pub mod self_signed {
                 sans: self.0.sans,
                 not_before: self.0.not_before,
                 not_after,
+                signature_algorithm: SignatureAlgorithm::default(),
             })
         }
 
@@ -1243,19 +1194,39 @@ pub mod self_signed {
     }
 
     impl SelfSignedIdentityBuilder<states::ReadyToBuild> {
-        /// Generates a self-signed certificate and private key for new identity.
+        /// Sets the certificate's signature algorithm.
         ///
-        /// # Returns
+        /// The default is [`SignatureAlgorithm::EcdsaP256`]. Older clients that pin
+        /// certificates may reject [`SignatureAlgorithm::EcdsaP384`] even when the
+        /// fingerprint matches. Both options use SHA-256 for the fingerprint.
         ///
-        /// Returns an [`Identity`] containing the certificate and private key,
-        /// or an error if the SANs are invalid (they are not valid *ASN.1* strings).
+        /// # Example
         ///
-        /// # Specifications
+        /// ```
+        /// use wtransport::tls::self_signed::SignatureAlgorithm;
+        /// use wtransport::Identity;
         ///
-        /// The certificate will be conforms to the following specifications:
+        /// let identity = Identity::self_signed_builder()
+        ///     .subject_alt_names(["localhost"])
+        ///     .from_now_utc()
+        ///     .validity_days(14)
+        ///     .signature_algorithm(SignatureAlgorithm::EcdsaP384)
+        ///     .build()
+        ///     .unwrap();
+        /// ```
+        pub fn signature_algorithm(mut self, algorithm: SignatureAlgorithm) -> Self {
+            self.0.signature_algorithm = algorithm;
+            self
+        }
+
+        /// Generates a self-signed identity.
         ///
-        /// - The certificate is an *X.509v3* certificate as defined in *RFC5280*.
-        /// - The key used in the Subject Public Key field uses `ECDSA P-256` algorithm.
+        /// The identity contains an X.509v3 certificate and its private key.
+        /// Use [`signature_algorithm`](Self::signature_algorithm) to choose how to sign it.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`InvalidSan`] if a subject alternative name is invalid.
         ///
         /// # Example
         ///
@@ -1273,8 +1244,13 @@ pub mod self_signed {
             let mut dname = DistinguishedName::new();
             dname.push(DnType::CommonName, "wtransport self-signed");
 
-            let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-                .expect("algorithm for key pair is supported");
+            let algorithm = match self.0.signature_algorithm {
+                SignatureAlgorithm::EcdsaP256 => &PKCS_ECDSA_P256_SHA256,
+                SignatureAlgorithm::EcdsaP384 => &PKCS_ECDSA_P384_SHA384,
+            };
+
+            let key_pair =
+                KeyPair::generate_for(algorithm).expect("algorithm for key pair is supported");
 
             let mut cert_params = CertificateParams::new(self.0.sans).map_err(|_| InvalidSan)?;
             cert_params.distinguished_name = dname;
@@ -1320,6 +1296,7 @@ pub mod self_signed {
             pub(super) sans: Vec<String>,
             pub(super) not_before: OffsetDateTime,
             pub(super) not_after: OffsetDateTime,
+            pub(super) signature_algorithm: SignatureAlgorithm,
         }
     }
 
@@ -1331,6 +1308,20 @@ pub use rustls;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "self-signed")]
+    use {
+        client::ServerHashVerification,
+        rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384},
+        rustls::client::danger::ServerCertVerifier,
+        rustls_pki_types::{ServerName, UnixTime},
+        self_signed::SignatureAlgorithm,
+        test_case::test_case,
+        time::Duration,
+        x509_parser::oid_registry::{
+            Oid, OID_EC_P256, OID_NIST_EC_P384, OID_SIG_ECDSA_WITH_SHA256,
+            OID_SIG_ECDSA_WITH_SHA384,
+        },
+    };
 
     #[test]
     fn invalid_certificate() {
@@ -1392,5 +1383,92 @@ mod tests {
             97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
             114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 64
         ])));
+    }
+
+    #[cfg(feature = "self-signed")]
+    #[test_case(&PKCS_ECDSA_P256_SHA256; "p256")]
+    #[test_case(&PKCS_ECDSA_P384_SHA384; "p384")]
+    fn accepts_pinned_certificate(algorithm: &'static rcgen::SignatureAlgorithm) {
+        let cert = utils::build_certificate(algorithm, Duration::days(14));
+        let verifier = ServerHashVerification::new([cert.hash()]);
+        let name = ServerName::try_from("localhost").unwrap();
+
+        verifier
+            .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
+            .unwrap();
+    }
+
+    #[cfg(feature = "self-signed")]
+    #[test]
+    fn rejects_wrong_hash() {
+        let cert = utils::build_certificate(&PKCS_ECDSA_P384_SHA384, Duration::days(14));
+        let verifier = ServerHashVerification::new([Sha256Digest::new([0; 32])]);
+        let name = ServerName::try_from("localhost").unwrap();
+
+        assert!(verifier
+            .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
+            .is_err());
+    }
+
+    #[cfg(feature = "self-signed")]
+    #[test]
+    fn rejects_validity_over_two_weeks() {
+        let validity = Duration::days(14) + Duration::seconds(1);
+        let cert = utils::build_certificate(&PKCS_ECDSA_P384_SHA384, validity);
+        let verifier = ServerHashVerification::new([cert.hash()]);
+        let name = ServerName::try_from("localhost").unwrap();
+
+        assert!(verifier
+            .verify_server_cert(&cert.0, &[], &name, &[], UnixTime::now())
+            .is_err());
+    }
+
+    #[cfg(feature = "self-signed")]
+    #[test]
+    fn defaults_to_ecdsa_p256() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+
+        utils::assert_algorithm(&identity, OID_EC_P256, OID_SIG_ECDSA_WITH_SHA256);
+    }
+
+    #[cfg(feature = "self-signed")]
+    #[test_case(SignatureAlgorithm::EcdsaP256, OID_EC_P256, OID_SIG_ECDSA_WITH_SHA256; "p256")]
+    #[test_case(SignatureAlgorithm::EcdsaP384, OID_NIST_EC_P384, OID_SIG_ECDSA_WITH_SHA384; "p384")]
+    fn uses_selected_algorithm(algorithm: SignatureAlgorithm, curve: Oid<'_>, signature: Oid<'_>) {
+        let identity = Identity::self_signed_builder()
+            .subject_alt_names(["localhost"])
+            .from_now_utc()
+            .validity_days(14)
+            .signature_algorithm(algorithm)
+            .build()
+            .unwrap();
+
+        utils::assert_algorithm(&identity, curve, signature);
+    }
+
+    #[cfg(feature = "self-signed")]
+    mod utils {
+        use super::*;
+
+        pub(super) fn build_certificate(
+            algorithm: &'static rcgen::SignatureAlgorithm,
+            validity: Duration,
+        ) -> Certificate {
+            let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+            let mut params = rcgen::CertificateParams::default();
+            params.not_before = time::OffsetDateTime::now_utc() - Duration::minutes(1);
+            params.not_after = params.not_before + validity;
+
+            Certificate(params.self_signed(&key).unwrap().der().clone())
+        }
+
+        pub(super) fn assert_algorithm(identity: &Identity, curve: Oid<'_>, signature: Oid<'_>) {
+            let der = identity.certificate_chain().as_slice()[0].der();
+            let (_, cert) = X509Certificate::from_der(der).unwrap();
+            let parameters = cert.public_key().algorithm.parameters().unwrap();
+
+            assert_eq!(parameters.as_oid().unwrap(), curve);
+            assert_eq!(cert.signature_algorithm.algorithm, signature);
+        }
     }
 }
