@@ -31,9 +31,9 @@ required-features = ["self-signed"]
 [dependencies]
 bytes = "1.4.0"
 pem = "3.0.4"
-quinn = { version = "0.11.6", default-features = false, features = ["runtime-tokio"] }
-rcgen = { version = "0.14.5", default-features = false, optional = true }
-rustls = { version = "0.23.48", default-features = false }
+quinn = { version = "0.11.6", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.5", default-features = false, features = ["aws_lc_rs"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs"] }
 rustls-native-certs = "0.8.0"
 rustls-pki-types = "1.13.2"
 sha2 = "0.11.0"
@@ -56,14 +56,11 @@ tokio = { version = "1.28.1", default-features = false, features = ["rt-multi-th
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
 
 [features]
-default = ["self-signed", "ring"]
-aws-lc-rs = ["quinn/aws-lc-rs", "quinn/rustls-aws-lc-rs", "rustls/aws-lc-rs", "rcgen?/aws_lc_rs"]
-aws-lc-rs-fips = ["quinn/aws-lc-rs-fips", "quinn/rustls-aws-lc-rs-fips", "rustls/fips", "rcgen?/fips"]
+default = ["self-signed"]
 dangerous-configuration = []
-fips = ["aws-lc-rs-fips"]
+fips = ["quinn/rustls-aws-lc-rs-fips", "rustls/fips", "rcgen?/fips"]
 quinn = []
 quinn-log = ["quinn/log"]
-ring = ["quinn/ring", "quinn/rustls", "rustls/ring", "rcgen?/ring"]
 self-signed = ["dep:rcgen"]
 
 [lints]

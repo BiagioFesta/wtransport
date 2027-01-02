@@ -605,22 +605,6 @@ pub fn build_native_cert_store() -> RootCertStore {
     root_store
 }
 
-pub(crate) fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
-    #[cfg(feature = "ring")]
-    {
-        #[allow(
-            deprecated,
-            reason = "The ring feature explicitly selects this provider"
-        )]
-        rustls::crypto::ring::default_provider()
-    }
-
-    #[cfg(not(feature = "ring"))]
-    {
-        rustls::crypto::aws_lc_rs::default_provider()
-    }
-}
-
 /// TLS configurations and utilities server-side.
 pub mod server {
     use super::*;
@@ -638,7 +622,7 @@ pub mod server {
     ///
     /// - `identity`: A reference to the identity containing the certificate chain and private key.
     pub fn build_default_tls_config(identity: Identity) -> TlsServerConfig {
-        let provider = Arc::new(default_crypto_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         let certificates = identity
             .certificate_chain
@@ -697,7 +681,7 @@ pub mod client {
         root_store: Arc<RootCertStore>,
         custom_verifier: Option<Arc<dyn ServerCertVerifier>>,
     ) -> TlsClientConfig {
-        let provider = Arc::new(default_crypto_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         let mut config = TlsClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -734,7 +718,8 @@ pub mod client {
         /// Creates a new instance of `NoServerVerification`.
         pub fn new() -> NoServerVerification {
             NoServerVerification {
-                supported_algorithms: default_crypto_provider().signature_verification_algorithms,
+                supported_algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms,
             }
         }
     }
@@ -802,7 +787,8 @@ pub mod client {
 
             Self {
                 hashes: BTreeSet::from_iter(hashes),
-                supported_algorithms: default_crypto_provider().signature_verification_algorithms,
+                supported_algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms,
             }
         }
 

@@ -1379,7 +1379,6 @@ impl Display for InvalidIdleTimeout {
 mod tests {
     use super::ClientConfig;
     use super::ServerConfig;
-    use crate::tls::default_crypto_provider;
 
     #[test]
     fn client_try_build_rejects_missing_initial_suite() {
@@ -1407,7 +1406,11 @@ mod tests {
 
     #[test]
     fn client_try_build_rejects_tls12_only() {
-        let tls_config = utils::client_tls_config(default_crypto_provider(), utils::TLS12_ONLY);
+        let tls_config = utils::client_tls_config(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            utils::TLS12_ONLY,
+        );
+
         let result = ClientConfig::builder()
             .with_bind_default()
             .with_custom_tls(tls_config)
@@ -1418,7 +1421,11 @@ mod tests {
 
     #[test]
     fn server_try_build_rejects_tls12_only() {
-        let tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS12_ONLY);
+        let tls_config = utils::server_tls_config(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            utils::TLS12_ONLY,
+        );
+
         let result = ServerConfig::builder()
             .with_bind_default(4433)
             .with_custom_tls(tls_config)
@@ -1433,7 +1440,7 @@ mod tests {
             let result = ClientConfig::builder()
                 .with_bind_default()
                 .with_custom_tls(utils::client_tls_config(
-                    default_crypto_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                     versions,
                 ))
                 .try_build();
@@ -1448,7 +1455,7 @@ mod tests {
             let result = ServerConfig::builder()
                 .with_bind_default(4433)
                 .with_custom_tls(utils::server_tls_config(
-                    default_crypto_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                     versions,
                 ))
                 .try_build();
@@ -1459,8 +1466,13 @@ mod tests {
 
     #[test]
     fn server_try_build_accepts_max_early_data_size() {
-        let mut tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS13_ONLY);
+        let mut tls_config = utils::server_tls_config(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            utils::TLS13_ONLY,
+        );
+
         tls_config.max_early_data_size = u32::MAX;
+
         let result = ServerConfig::builder()
             .with_bind_default(4433)
             .with_custom_tls(tls_config)
@@ -1471,8 +1483,13 @@ mod tests {
 
     #[test]
     fn server_try_build_rejects_invalid_early_data_size() {
-        let mut tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS13_ONLY);
+        let mut tls_config = utils::server_tls_config(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            utils::TLS13_ONLY,
+        );
+
         tls_config.max_early_data_size = 1024;
+
         let result = ServerConfig::builder()
             .with_bind_default(4433)
             .with_custom_tls(tls_config)
@@ -1484,7 +1501,6 @@ mod tests {
     mod utils {
         use crate::config::TlsClientConfig;
         use crate::config::TlsServerConfig;
-        use crate::tls::default_crypto_provider;
         use rustls::SupportedProtocolVersion;
         use std::sync::Arc;
 
@@ -1496,10 +1512,12 @@ mod tests {
         ];
 
         pub(super) fn provider_without_aes128() -> rustls::crypto::CryptoProvider {
-            let mut provider = default_crypto_provider();
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+
             provider
                 .cipher_suites
                 .retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+
             provider
         }
 
